@@ -50,7 +50,16 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Build Windows desktop installers
         working-directory: apps/desktop
-        run: npm run tauri build
+        shell: pwsh
+        run: |
+          npm run tauri build *> tauri-build.log
+          $buildExitCode = $LASTEXITCODE
+          Get-Content tauri-build.log
+          if ($buildExitCode -ne 0) {
+            Add-Content $env:GITHUB_STEP_SUMMARY "## Windows desktop build failed (exit $buildExitCode)"
+            Get-Content tauri-build.log -Tail 120 | Add-Content $env:GITHUB_STEP_SUMMARY
+            exit $buildExitCode
+          }
       - name: Upload Windows installers
         uses: actions/upload-artifact@v4
         with:
