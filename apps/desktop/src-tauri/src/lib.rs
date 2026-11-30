@@ -1162,7 +1162,7 @@ mod backup_tests {
     fn fts_query_splits_hyphenated_drawing_identifiers() {
         assert_eq!(
             build_fts_query("EST-001"),
-            Some("\\"EST\\"* AND \\"001\\"*".to_string())
+            Some("\"EST\"* AND \"001\"*".to_string())
         );
         assert_eq!(build_fts_query("x"), None);
     }
@@ -1272,7 +1272,7 @@ mod backup_tests {
             "INSERT INTO extracted_document_text(file_id,sha256,content,character_count,parser_version,page_count,pages_with_text)
              VALUES (1,'abc','Estrutura de concreto EST-001',30,'test',2,2)", []
         ).expect("insert extracted text");
-        let original_query = "\\"EST-001\\"";
+        let original_query = "\"EST-001\"";
         let found: i64 = connection.query_row(
             "SELECT COUNT(*) FROM document_text_fts WHERE document_text_fts MATCH ?1",
             params![original_query], |row| row.get(0)
@@ -1286,7 +1286,7 @@ mod backup_tests {
             "SELECT COUNT(*) FROM document_text_fts WHERE document_text_fts MATCH ?1",
             params![original_query], |row| row.get(0)
         ).expect("search stale content");
-        let updated_query = "\\"DRE-014\\"";
+        let updated_query = "\"DRE-014\"";
         let current: i64 = connection.query_row(
             "SELECT COUNT(*) FROM document_text_fts WHERE document_text_fts MATCH ?1",
             params![updated_query], |row| row.get(0)
