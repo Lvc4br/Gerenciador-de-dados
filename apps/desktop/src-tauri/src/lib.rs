@@ -5,7 +5,7 @@ mod suggestions;
 use rusqlite::{backup::Backup, params, Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{fs::{File, Metadata}, io::Read, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tauri::{Emitter, Manager};
 use walkdir::WalkDir;
 
@@ -274,16 +274,73 @@ fn build_fts_query(search: &str) -> Option<String> {
     if terms.is_empty() { None } else { Some(terms.join(" AND ")) }
 }
 
-fn hash_file(path: &Path) -> Result<String, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    byte_size: u64,
+    modified_at: Option<SystemTime>,
+}
+
+impl From<&Metadata> for FileStamp {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            byte_size: metadata.len(),
+            modified_at: metadata.modified().ok(),
+        }
+    }
+}
+
+fn ensure_stable_file(
+    before: &FileStamp,
+    after_handle: &FileStamp,
+    after_path: &FileStamp,
+    bytes_read: u64,
+) -> Result<(), String> {
+    if before.byte_size != bytes_read || before != after_handle || after_handle != after_path {
+        return Err("O arquivo mudou durante a leitura; será reprocessado na próxima indexação.".into());
+    }
+    Ok(())
+}
+
+fn hash_file_since(path: &Path, expected: &FileStamp) -> Result<(String, FileStamp), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let opened = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
+    if &opened != expected {
+        return Err("O arquivo mudou antes da leitura; será reprocessado na próxima indexação.".into());
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 1024 * 1024];
+    let mut bytes_read = 0u64;
     loop {
         let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
         if read == 0 { break; }
+        bytes_read += read as u64;
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let after_handle = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
+    let after_path = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
+    ensure_stable_file(&opened, &after_handle, &after_path, bytes_read)?;
+    Ok((format!("{:x}", hasher.finalize()), opened))
+}
+
+fn retry_once_if_file_changed<T, F>(first: Result<T, String>, retry: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    match first {
+        Err(error) if error.starts_with("O arquivo mudou") => retry(),
+        result => result,
+    }
+}
+
+fn hash_file_with_retry(path: &Path, expected: &FileStamp) -> Result<(String, FileStamp), String> {
+    let first = hash_file_since(path, expected);
+    retry_once_if_file_changed(first, || {
+            let refreshed = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
+            if refreshed.byte_size > MAX_FILE_SIZE {
+                return Err("O arquivo mudou e excede o limite de indexação; será ignorado na próxima varredura.".into());
+            }
+            hash_file_since(path, &refreshed)
+    })
 }
 
 fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSummary, String> {
@@ -340,13 +397,14 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
             );
             continue;
         }
-        let hash = match hash_file(path) {
+        let initial_stamp = FileStamp::from(&metadata);
+        let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp) {
             Ok(value) => value,
             Err(_) => { errors += 1; continue; }
         };
         let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let modified = metadata.modified().ok()
+        let modified = indexed_stamp.modified_at
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs().to_string())
             .unwrap_or_default();
@@ -359,7 +417,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
              byte_size=excluded.byte_size, modified_at=excluded.modified_at,
              sha256=excluded.sha256, status='indexed', indexed_at=CURRENT_TIMESTAMP,
              last_seen_scan_id=excluded.last_seen_scan_id",
-            params![root_id, relative, filename, extension, metadata.len() as i64, modified, hash, scan_id]
+            params![root_id, relative, filename, extension, indexed_stamp.byte_size as i64, modified, hash, scan_id]
         ).is_ok() {
             let file_id: i64 = transaction.query_row(
                 "SELECT id FROM files WHERE root_id=?1 AND relative_path=?2",
@@ -368,7 +426,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
             transaction.execute(
                 "INSERT OR IGNORE INTO file_versions(file_id,sha256,byte_size,modified_at)
                  VALUES (?1,?2,?3,?4)",
-                params![file_id, hash, metadata.len() as i64, modified]
+                params![file_id, hash, indexed_stamp.byte_size as i64, modified]
             ).map_err(|e| e.to_string())?;
             suggestions::analyze_and_store(&transaction, file_id, &filename)?;
             indexed += 1;
@@ -768,7 +826,7 @@ fn extract_pdf_text_blocking(app: tauri::AppHandle, file_id: i64) -> Result<serd
     if metadata.len() > MAX_PDF_BYTES {
         return Err("PDF excede o limite de 200 MB para extração.".into());
     }
-    let current_hash = hash_file(&file_path)?;
+    let (current_hash, _) = hash_file_with_retry(Path::new(&file_path), &FileStamp::from(&metadata))?;
     if current_hash != expected_hash {
         return Err("O PDF foi alterado desde a última varredura. Execute uma nova indexação antes de extrair.".into());
     }
@@ -1157,6 +1215,66 @@ pub fn run() {
 #[cfg(test)]
 mod backup_tests {
     use super::*;
+
+    #[test]
+    fn stable_file_check_rejects_changes_during_hashing() {
+        let before = FileStamp {
+            byte_size: 8,
+            modified_at: Some(UNIX_EPOCH),
+        };
+        let changed_size = FileStamp {
+            byte_size: 9,
+            modified_at: Some(UNIX_EPOCH + Duration::from_secs(1)),
+        };
+        let changed_timestamp = FileStamp {
+            byte_size: before.byte_size,
+            modified_at: Some(UNIX_EPOCH + Duration::from_secs(1)),
+        };
+        assert!(ensure_stable_file(&before, &changed_size, &changed_size, 9).is_err());
+        assert!(ensure_stable_file(&before, &changed_timestamp, &changed_timestamp, 8).is_err());
+        assert!(ensure_stable_file(&before, &before, &before, 7).is_err());
+        assert!(ensure_stable_file(&before, &before, &before, 8).is_ok());
+    }
+
+    #[test]
+    fn changed_file_is_retried_once_but_other_errors_are_not_retried() {
+        let mut retried = false;
+        let result = retry_once_if_file_changed(
+            Err("O arquivo mudou durante a leitura.".into()),
+            || {
+                retried = true;
+                Ok(42)
+            },
+        );
+        assert_eq!(result.expect("retry result"), 42);
+        assert!(retried);
+
+        retried = false;
+        let result: Result<(), String> = retry_once_if_file_changed(
+            Err("Permissão negada.".into()),
+            || {
+                retried = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!retried);
+    }
+
+    #[test]
+    fn hash_file_since_returns_sha256_for_a_stable_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ged-hash-stability-{}-{}.bin",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::write(&path, b"stable fixture").expect("write fixture");
+        let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
+        let (result, verified_stamp) = hash_file_with_retry(&path, &stamp).expect("hash stable file");
+        assert_eq!(result, format!("{:x}", Sha256::digest(b"stable fixture")));
+        assert_eq!(verified_stamp, stamp);
+        std::fs::remove_file(path).expect("remove fixture");
+    }
 
     #[test]
     fn fts_query_splits_hyphenated_drawing_identifiers() {

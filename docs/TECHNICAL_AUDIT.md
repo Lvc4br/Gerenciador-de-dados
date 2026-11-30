@@ -75,6 +75,8 @@ Na continuação da Fase 0, foram adicionadas à branch:
 
 **Limitações ainda abertas:** ainda não há cancelamento da varredura; o histórico atual não armazena cópias binárias, então não permite restaurar versões individuais de documentos. Backup e restauração do banco foram implementados; há teste unitário do mecanismo de cópia, mas ainda faltam teste funcional de ponta a ponta em Windows e teste com bancos maiores. As alterações aguardam confirmação do CI Windows.
 
+**Atualização na branch `codex/phase0-ged`:** a rotina de hash agora compara tamanho e data de modificação antes da leitura, no handle após a leitura e no caminho após a leitura, além de conferir os bytes processados. Divergência retorna erro e deixa o item elegível para nova indexação; não consolida fingerprint inconsistente. Foram adicionados testes unitários para estabilidade e hash estável. `cargo` não existe neste ambiente, portanto compilação e testes ainda não foram executados.
+
 ## 4. Achados da auditoria — prioridade
 
 | Prioridade | Achado | Risco / efeito | Recomendação |

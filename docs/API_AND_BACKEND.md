@@ -2,13 +2,13 @@
 
 ## 1. Papel do backend
 
-No GED desktop, o backend é um **motor local empacotado**, não um servidor remoto obrigatório. A interface React comunica-se com Tauri e com o sidecar Python. O usuário não precisa instalar Python, Node ou banco de dados.
+No GED desktop, o backend implementado é um **motor local Rust/Tauri**, não um servidor remoto obrigatório. A interface React comunica-se com comandos Tauri. O indexador Python continua experimental e não é sidecar do aplicativo. O instalador ainda precisa ser validado antes de afirmar que o usuário não precisa instalar dependências.
 
 ## 2. Contrato de comunicação
 
-Operações rápidas (abrir diálogo de pasta, obter configuração, abrir arquivo/URL permitido) usam comandos Tauri. Operações longas (varrer diretório, extrair DWG/PDF, indexar, comparar e exportar) viram jobs no motor Python e emitem eventos de progresso.
+No código atual, seleção de pasta, catálogo, varredura e extração textual de PDF usam comandos Rust/Tauri; varredura e PDF executam em `spawn_blocking` e emitem progresso onde implementado. Comparação, extração DWG e exportação ainda são capacidades futuras, não jobs disponíveis.
 
-Contrato conceitual:
+Contrato futuro proposto (não representa comandos já entregues):
 
 - `start_scan(root_id, options) -> job_id`
 - `get_job(job_id) -> JobStatus`
@@ -19,9 +19,9 @@ Contrato conceitual:
 - `compare_versions(version_a, version_b) -> ComparisonJob`
 - `export_selection(selection, format, options) -> ExportJob`
 
-Todos os comandos validam caminhos, IDs e permissões do perfil local. Não aceitar caminho arbitrário vindo da interface sem validação.
+Os comandos existentes devem validar caminhos e IDs no backend; não aceitar caminho arbitrário da interface sem validação. Cancelamento/checkpoint ainda não está implementado.
 
-## 3. Estrutura do motor
+## 3. Estrutura futura do motor Python (ainda não integrada)
 
 ```text
 engine/
@@ -51,7 +51,7 @@ SQLite com foreign keys, WAL quando apropriado, FTS5, índices e migrações ver
 
 Tabelas principais: projects, documents, document_locations, document_versions, extractions, metadata_values, taxonomies, findings, document_relations, ingestion_jobs, export_jobs, audit_events e settings.
 
-## 5. Modelo de job
+## 5. Modelo futuro de job persistente
 
 Estados: queued, running, succeeded, partial, failed, cancelled. Cada job guarda progresso, itens processados, erros por arquivo, duração, versão do pipeline e timestamps. Retomar varredura não deve duplicar registros. Cancelamento deve ser cooperativo e seguro.
 
@@ -132,3 +132,10 @@ O executável usa a biblioteca Rust `pdf-extract` no backend Tauri. A extração
 - O parser também propõe número de desenho, revisão e título quando encontra padrões explícitos no texto. As propostas ficam separadas dos metadados confirmados, recebem uma pontuação heurística não calibrada (não é probabilidade de acerto) e aparecem na tela Revisão junto às evidências do nome e do carimbo. Se o nome não gerar sugestão, uma sugestão de origem `pdf_content` pode ser criada. Nenhum campo é confirmado automaticamente.
 
 O extrator Python `ged_indexer.pdf` e os comandos CLI documentados anteriormente permanecem experimentais e independentes. Eles não são utilizados pelo executável desktop, que usa o banco SQLite próprio do aplicativo.
+
+## Estado de implementação autoritativo
+
+- Desktop atual: Tauri 2 + React/TypeScript + comandos locais Rust + SQLite/FTS5.
+- Python: CLI/protótipo independente; não empacotado nem conectado como sidecar.
+- `scan_folder` persiste estado da execução, mas ainda não expõe `job_id`, cancelamento, checkpoint ou retomada.
+- Para funcionalidades entregues, consultar `README.md`, `ARCHITECTURE.md` e `TECHNICAL_AUDIT.md`; este documento mantém os contratos futuros acima como proposta.
