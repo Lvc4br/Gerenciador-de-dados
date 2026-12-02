@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { isPreviewMode, previewInvoke } from "./preview/mockBackend";
 import { listen } from "@tauri-apps/api/event";
@@ -642,6 +642,8 @@ function App() {
   const [query, setQuery] = useState("");
   const [stats, setStats] = useState<DashboardStats>(emptyStats);
   const [scanning, setScanning] = useState(false);
+  const [selectingFolder, setSelectingFolder] = useState(false);
+  const folderOperationLock = useRef(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
@@ -698,30 +700,49 @@ function App() {
   }
 
   async function importFolder() {
+    if (folderOperationLock.current) return;
+    folderOperationLock.current = true;
     setError("");
     if (isPreviewMode) {
-      setMessage("Prévia visual: para indexar uma pasta real, execute o GED em modo desktop com npm run tauri dev.");
+      setMessage("Pr\u00e9via visual: execute o aplicativo desktop para indexar uma pasta real.");
+      folderOperationLock.current = false;
       return;
     }
-    const selected = await open({ directory: true, multiple: false, title: "Selecionar pasta de projetos" });
-    if (typeof selected !== "string") return;
-    setScanning(true);
-    setMessage("Preparando indexação. Os originais não serão modificados.");
+    setSelectingFolder(true);
     let stopListening: (() => void) | undefined;
     try {
+      const selected = await open({ directory: true, multiple: false, title: "Selecionar pasta de projetos" });
+      if (typeof selected !== "string" || !selected.trim()) {
+        setMessage("Sele\u00e7\u00e3o cancelada. Nenhuma pasta foi indexada.");
+        return;
+      }
+      if (!window.confirm(`Pasta selecionada para indexa\u00e7\u00e3o. Os arquivos originais n\u00e3o ser\u00e3o modificados.\n\n${selected}\n\nIniciar?`)) {
+        setMessage("Indexa\u00e7\u00e3o cancelada. Nenhuma pasta foi processada.");
+        return;
+      }
+      setSelectingFolder(false);
+      setScanning(true);
+      setMessage("Preparando indexa\u00e7\u00e3o. Os originais n\u00e3o ser\u00e3o modificados.");
       stopListening = await listen<ScanProgress>("scan-progress", event => {
         const progress = event.payload;
         setMessage(`Verificados ${progress.visited.toLocaleString("pt-BR")} arquivos — ${progress.indexed.toLocaleString("pt-BR")} indexados, ${progress.skipped} ignorados e ${progress.errors} erros.`);
       });
       const result = await invoke<ScanSummary>("scan_folder", { folder: selected });
       await refreshStats();
-      setMessage(`Indexação concluída: ${result.indexed} arquivo(s) indexado(s), ${result.skipped} ignorado(s), ${result.errors} erro(s), ${result.missing} ausente(s). ${result.duplicate_hash_groups} grupo(s) de hashes duplicados. ${result.reconciliation_complete ? "Reconciliação concluída." : "Reconciliação parcial: houve erros ao percorrer a pasta; arquivos não foram marcados como ausentes."}`);
+      setMessage(`Indexa\u00e7\u00e3o conclu\u00edda: ${result.indexed} arquivo(s) indexado(s), ${result.skipped} ignorado(s), ${result.errors} erro(s), ${result.missing} ausente(s). ${result.duplicate_hash_groups} grupo(s) de hashes duplicados. ${result.reconciliation_complete ? "Reconcilia\u00e7\u00e3o conclu\u00edda." : "Reconcilia\u00e7\u00e3o parcial: houve erros ao percorrer a pasta; arquivos n\u00e3o foram marcados como ausentes."}`);
     } catch (reason) {
       setError(String(reason));
       setMessage("");
     } finally {
-      stopListening?.();
-      setScanning(false);
+      try {
+        stopListening?.();
+      } catch (cleanupError) {
+        console.error("Falha ao encerrar listener de progresso:", cleanupError);
+      } finally {
+        setSelectingFolder(false);
+        setScanning(false);
+        folderOperationLock.current = false;
+      }
     }
   }
 
@@ -767,7 +788,7 @@ function App() {
                 <div className="dashboard-actions">
                   <button className="secondary-button" onClick={() => void createBackup()} disabled={scanning}><Archive size={16} /> Backup</button>
                   <button className="secondary-button" onClick={() => void restoreBackup()} disabled={scanning}><ShieldCheck size={16} /> Restaurar</button>
-                  <button className="primary-button" onClick={importFolder} disabled={scanning}><FolderOpen size={17} /> {scanning ? "Indexando..." : "Importar pasta"}</button>
+                  <button className="primary-button" onClick={importFolder} disabled={scanning || selectingFolder}><FolderOpen size={17} /> {scanning ? "Indexando..." : selectingFolder ? "Selecionando..." : "Importar pasta"}</button>
                 </div>
               </div>
 
