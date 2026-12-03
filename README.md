@@ -1,3 +1,5 @@
+> **Diretriz atual EGT:** o GED será desenvolvido como aplicação desktop local para Windows, com funcionamento offline. Não há versão web, sincronização remota, API pública ou integração com serviços externos aprovada nesta etapa. Qualquer possibilidade futura de acesso remoto ou infraestrutura central depende de discussão e aprovação separadas. Consulte [a diretriz tecnológica EGT](docs/EGT_LOCAL_STANDARD.md).
+
 # GED — Gerenciador de Engenharia e Documentos
 
 Aplicativo **desktop para Windows**, distribuído como instalador e executável, para organizar, localizar, analisar, comparar e reutilizar projetos anteriores de engenharia civil.
