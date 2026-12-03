@@ -10,7 +10,7 @@ Aplicativo **desktop para Windows**, distribuído como instalador e executável,
 
 O GED é um programa instalado no computador do usuário. A operação principal deve funcionar **offline**, sem depender de navegador, servidor remoto ou conexão com a internet. O alvo inicial é Windows 10 ou superior, x64, com um engenheiro usando um computador por vez.
 
-A arquitetura poderá evoluir para sincronização opcional com servidor corporativo, mas isso não é requisito do MVP.
+Acesso remoto, sincronização, versão web ou integração com servidor corporativo não fazem parte do escopo aprovado. Qualquer possibilidade futura depende de discussão e aprovação separadas.
 
 ## Visão do produto
 
@@ -75,7 +75,7 @@ Para abrir uma demonstração da interface sem compilar Rust, consulte [o guia d
 6. Permitir correção humana, registrar quem corrigiu e preservar o valor extraído.
 7. Respeitar licenças de bibliotecas, conversores e formatos proprietários.
 8. Restringir acesso a arquivos locais aos diretórios autorizados pelo usuário.
-9. Não enviar documentos para serviços externos/IA em nuvem sem consentimento explícito.
+9. Não transmitir documentos ou metadados a serviços externos no escopo atual.
 10. Tratar arquivos não suportados ou corrompidos como falhas explícitas, nunca como sucesso silencioso.
 
 ## Estado atual da implementação
