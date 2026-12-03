@@ -13,7 +13,7 @@ O GED é um **aplicativo desktop Windows**, instalado localmente e distribuído 
 - Python: motor experimental separado para parsers e análises especializadas; ainda não empacotado nem conectado como sidecar do executável.
 - OCR e adaptadores Office/CAD/BIM: componentes futuros, sujeitos a provas técnicas e validação de licença.
 - Sistema de arquivos: originais e derivados locais.
-- Serviços externos opcionais: somente para sincronização, IA remota ou integrações explicitamente habilitadas.
+- Não há serviços externos no escopo atual. Processamento e armazenamento são locais.
 
 O aplicativo deve operar offline para importação local, pesquisa, classificação, análise, visualização suportada e exportação.
 
@@ -32,7 +32,6 @@ flowchart TB
   CORE -. futuro .-> PY[Python sidecar opcional]
   PY --> OCR[OCR e parsers especializados]
   PY --> CAD[Adaptadores Office, CAD e BIM]
-  APP -. opcional e consentido .-> SYNC[Servidor corporativo futuro]
 ```
 
 ## 3. Organização do código
@@ -132,11 +131,11 @@ Implementar adaptadores com capacidades declaradas por formato/versão. DWG e RV
 - Não executar macros, scripts ou conteúdo ativo dos documentos.
 - Processar arquivos potencialmente maliciosos em subprocessos isolados, com limites de tempo/memória.
 - Guardar tokens/segredos no armazenamento seguro do sistema operacional quando necessário.
-- Não enviar documentos para nuvem sem consentimento explícito.
+- Não transmitir documentos ou metadados a serviços externos no escopo atual.
 - Logs sem conteúdo sensível; auditoria de importação, edição, exportação e exclusão.
 - Backup do catálogo e opção de backup dos arquivos gerenciados.
 - Assinatura do instalador e atualização segura antes de distribuição ampla.
 
-## 12. Evolução multiusuário
+## 12. Limite de escopo para acesso remoto e multiusuário
 
-A primeira versão é local e single-user/perfil local. Para colaboração futura, adicionar serviço de sincronização e API corporativa como módulo opcional, com conflitos de sincronização, identidade central e PostgreSQL no servidor. Não introduzir PostgreSQL, Redis, MinIO ou dependência de nuvem no MVP desktop.
+A versão atual é local e single-user/perfil local. Não desenvolver versão web, API pública, sincronização remota, integração com nuvem ou serviço multiusuário nesta etapa. Qualquer necessidade futura deverá ser discutida e aprovada separadamente, incluindo requisitos de segurança, identidade, infraestrutura, custos e governança. Não tratar essa evolução como compromisso técnico já assumido.

@@ -95,8 +95,9 @@
 - Logs, crash reports com consentimento e diagnóstico local.
 - Backup agendado e recuperação testada.
 - Otimização para grandes bibliotecas.
-- Sincronização multiusuário opcional, com servidor corporativo separado.
-- Integrações com SharePoint/Autodesk Construction Cloud somente se houver demanda e autorização.
+- Revisar requisitos de manutenção, suporte, segurança local e recuperação.
+
+**Fora do roadmap aprovado:** versão web, sincronização multiusuário, API remota, servidor corporativo e integrações externas. Esses temas só poderão entrar em um novo planejamento após discussão e aprovação específicas.
 
 ## Indicadores de sucesso
 
@@ -121,7 +122,7 @@
 | Falsos positivos | Regras versionadas, conjunto ouro e revisão humana |
 | Corrupção do catálogo | Transações, backup e recuperação |
 | Atualização do aplicativo | Assinatura, validação e rollback |
-| Envio indevido de documentos | Processamento local por padrão e consentimento explícito para nuvem |
+| Envio indevido de documentos | Não transmitir documentos ou metadados a serviços externos no escopo atual |
 
 ## Definição de pronto
 
