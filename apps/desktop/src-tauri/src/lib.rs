@@ -903,7 +903,7 @@ fn extract_pdf_text_blocking(app: tauri::AppHandle, file_id: i64) -> Result<serd
     if metadata.len() > MAX_PDF_BYTES {
         return Err("PDF excede o limite de 200 MB para extração.".into());
     }
-    let (current_hash, _) = hash_file_with_retry(Path::new(&file_path), &FileStamp::from(&metadata))?;
+    let (current_hash, _) = hash_file_with_retry(Path::new(&file_path), &FileStamp::from(&metadata), &AtomicU8::new(SCAN_RUNNING))?;
     if current_hash != expected_hash {
         return Err("O PDF foi alterado desde a última varredura. Execute uma nova indexação antes de extrair.".into());
     }
