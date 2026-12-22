@@ -466,6 +466,26 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
             }
         } else { errors += 1; }
     }
+    if cancel_state.compare_exchange(SCAN_RUNNING, SCAN_FINALIZING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        drop(transaction);
+        connection.execute(
+            "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status='cancelled' WHERE id=?1",
+            params![scan_id]
+        ).map_err(|e| e.to_string())?;
+        let missing: u64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
+            params![root_id], |row| row.get(0)
+        ).map_err(|e| e.to_string())?;
+        let duplicate_hash_groups: u64 = connection.query_row(
+            "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
+            [], |row| row.get(0)
+        ).map_err(|e| e.to_string())?;
+        return Ok(ScanSummary {
+            root: root.to_string_lossy().to_string(), cancelled: true, indexed: 0, skipped: 0,
+            errors: 0, missing, reconciliation_complete: false, duplicate_hash_groups
+        });
+    }
+
     if traversal_errors == 0 {
         transaction.execute(
             "UPDATE files SET status='missing' WHERE root_id=?1 AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?2)",
@@ -488,16 +508,53 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
     ).map_err(|e| e.to_string())?;
 
     Ok(ScanSummary {
-        root: root.to_string_lossy().to_string(), indexed, skipped, errors,
+        root: root.to_string_lossy().to_string(), cancelled: false, indexed, skipped, errors,
         missing, reconciliation_complete: traversal_errors == 0, duplicate_hash_groups
     })
 }
 
 #[tauri::command]
-async fn scan_folder(app: tauri::AppHandle, folder: String) -> Result<ScanSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_folder_blocking(app, folder))
-        .await
-        .map_err(|error| error.to_string())?
+async fn scan_folder(
+    app: tauri::AppHandle,
+    state: State<'_, ScanControl>,
+    folder: String,
+) -> Result<ScanSummary, String> {
+    let cancel_state = Arc::new(AtomicU8::new(SCAN_RUNNING));
+    {
+        let mut active = state.active.lock().map_err(|_| "Não foi possível verificar a indexação ativa.".to_string())?;
+        if active.is_some() {
+            return Err("Já existe uma indexação em andamento.".into());
+        }
+        *active = Some(cancel_state.clone());
+    }
+
+    let worker_state = cancel_state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        scan_folder_blocking(app, folder, worker_state)
+    }).await.map_err(|error| error.to_string());
+
+    let mut active = state.active.lock().map_err(|_| "Não foi possível liberar o controle da indexação.".to_string())?;
+    if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &cancel_state)) {
+        *active = None;
+    }
+    result?
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, ScanControl>) -> Result<(), String> {
+    let active = state.active.lock().map_err(|_| "Não foi possível acessar a indexação ativa.".to_string())?;
+    let Some(cancel_state) = active.as_ref() else {
+        return Err("Não há indexação em andamento para cancelar.".into());
+    };
+    cancel_state.compare_exchange(
+        SCAN_RUNNING, SCAN_CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire
+    ).map(|_| ()).map_err(|current| {
+        if current == SCAN_FINALIZING {
+            "A indexação já está finalizando e não pode mais ser cancelada.".into()
+        } else {
+            "O cancelamento já foi solicitado.".into()
+        }
+    })
 }
 
 
@@ -1225,8 +1282,9 @@ fn set_project_file_link(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ScanControl::default())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![scan_folder, get_dashboard_stats, create_database_backup, restore_database_backup, list_files, extract_pdf_text, extract_pending_pdf_text, list_file_versions, list_discrepancies, list_filename_suggestions, review_filename_suggestion, apply_accepted_filename_suggestion, list_projects, create_project, update_project, archive_project, list_project_roots, set_project_root_link, list_project_disciplines, save_project_discipline, delete_project_discipline, list_project_files, set_project_file_link])
+        .invoke_handler(tauri::generate_handler![scan_folder, cancel_scan, get_dashboard_stats, create_database_backup, restore_database_backup, list_files, extract_pdf_text, extract_pending_pdf_text, list_file_versions, list_discrepancies, list_filename_suggestions, review_filename_suggestion, apply_accepted_filename_suggestion, list_projects, create_project, update_project, archive_project, list_project_roots, set_project_root_link, list_project_disciplines, save_project_discipline, delete_project_discipline, list_project_files, set_project_file_link])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o GED Desktop");
 }
@@ -1290,10 +1348,32 @@ mod backup_tests {
         ));
         std::fs::write(&path, b"stable fixture").expect("write fixture");
         let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
-        let (result, verified_stamp) = hash_file_with_retry(&path, &stamp).expect("hash stable file");
+        let cancel_state = AtomicU8::new(SCAN_RUNNING);
+        let (result, verified_stamp) = hash_file_with_retry(&path, &stamp, &cancel_state).expect("hash stable file");
         assert_eq!(result, format!("{:x}", Sha256::digest(b"stable fixture")));
         assert_eq!(verified_stamp, stamp);
         std::fs::remove_file(path).expect("remove fixture");
+    }
+
+    #[test]
+    fn cancelled_hash_stops_before_reading_file() {
+        let path = std::env::temp_dir().join(format!("ged-cancel-hash-{}.bin", std::process::id()));
+        std::fs::write(&path, b"cancel fixture").expect("write fixture");
+        let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
+        let cancel_state = AtomicU8::new(SCAN_CANCEL_REQUESTED);
+        let result = hash_file_since(&path, &stamp, &cancel_state);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(result.unwrap_err(), SCAN_CANCELLED_ERROR);
+    }
+
+    #[test]
+    fn cancellation_is_rejected_after_scan_enters_finalization() {
+        let state = AtomicU8::new(SCAN_FINALIZING);
+        let result = state.compare_exchange(
+            SCAN_RUNNING, SCAN_CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire
+        );
+        assert!(result.is_err());
+        assert_eq!(state.load(Ordering::Acquire), SCAN_FINALIZING);
     }
 
     #[test]
