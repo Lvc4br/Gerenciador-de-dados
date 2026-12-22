@@ -12,7 +12,7 @@ import {
 
 type Section = "Visão geral" | "Projetos" | "Explorador" | "Revisão" | "Divergências" | "Exportações";
 type DashboardStats = { root_count: number; file_count: number; duplicate_hash_groups: number; drawing_metadata_count: number; discrepancy_count: number };
-type ScanSummary = { root: string; indexed: number; skipped: number; errors: number; missing: number; reconciliation_complete: boolean; duplicate_hash_groups: number };
+type ScanSummary = { root: string; cancelled: boolean; indexed: number; skipped: number; errors: number; missing: number; reconciliation_complete: boolean; duplicate_hash_groups: number };
 type ScanProgress = { root: string; visited: number; indexed: number; skipped: number; errors: number };
 
 const navigation: { label: Section; icon: typeof LayoutDashboard }[] = [
@@ -643,6 +643,7 @@ function App() {
   const [stats, setStats] = useState<DashboardStats>(emptyStats);
   const [scanning, setScanning] = useState(false);
   const [selectingFolder, setSelectingFolder] = useState(false);
+  const [cancelRequested, setCancelRequested] = useState(false);
   const folderOperationLock = useRef(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -699,6 +700,19 @@ function App() {
     }
   }
 
+  async function requestScanCancellation() {
+    if (cancelRequested) return;
+    setCancelRequested(true);
+    setError("");
+    try {
+      await invoke<void>("cancel_scan");
+      setMessage("Cancelamento solicitado. O GED está encerrando a leitura e descartará as alterações desta indexação.");
+    } catch (reason) {
+      setCancelRequested(false);
+      setError(String(reason));
+    }
+  }
+
   async function importFolder() {
     if (folderOperationLock.current) return;
     folderOperationLock.current = true;
@@ -722,6 +736,7 @@ function App() {
       }
       setSelectingFolder(false);
       setScanning(true);
+      setCancelRequested(false);
       setMessage("Preparando indexa\u00e7\u00e3o. Os originais n\u00e3o ser\u00e3o modificados.");
       stopListening = await listen<ScanProgress>("scan-progress", event => {
         const progress = event.payload;
@@ -729,7 +744,11 @@ function App() {
       });
       const result = await invoke<ScanSummary>("scan_folder", { folder: selected });
       await refreshStats();
-      setMessage(`Indexa\u00e7\u00e3o conclu\u00edda: ${result.indexed} arquivo(s) indexado(s), ${result.skipped} ignorado(s), ${result.errors} erro(s), ${result.missing} ausente(s). ${result.duplicate_hash_groups} grupo(s) de hashes duplicados. ${result.reconciliation_complete ? "Reconcilia\u00e7\u00e3o conclu\u00edda." : "Reconcilia\u00e7\u00e3o parcial: houve erros ao percorrer a pasta; arquivos n\u00e3o foram marcados como ausentes."}`);
+      if (result.cancelled) {
+        setMessage("Indexação cancelada. As alterações desta execução foram descartadas, o banco anterior foi preservado e nenhum arquivo foi marcado como ausente.");
+      } else {
+        setMessage(`Indexa\u00e7\u00e3o conclu\u00edda: ${result.indexed} arquivo(s) indexado(s), ${result.skipped} ignorado(s), ${result.errors} erro(s), ${result.missing} ausente(s). ${result.duplicate_hash_groups} grupo(s) de hashes duplicados. ${result.reconciliation_complete ? "Reconcilia\u00e7\u00e3o conclu\u00edda." : "Reconcilia\u00e7\u00e3o parcial: houve erros ao percorrer a pasta; arquivos n\u00e3o foram marcados como ausentes."}`);
+      }
     } catch (reason) {
       setError(String(reason));
       setMessage("");
@@ -741,6 +760,7 @@ function App() {
       } finally {
         setSelectingFolder(false);
         setScanning(false);
+        setCancelRequested(false);
         folderOperationLock.current = false;
       }
     }
@@ -788,6 +808,7 @@ function App() {
                 <div className="dashboard-actions">
                   <button className="secondary-button" onClick={() => void createBackup()} disabled={scanning}><Archive size={16} /> Backup</button>
                   <button className="secondary-button" onClick={() => void restoreBackup()} disabled={scanning}><ShieldCheck size={16} /> Restaurar</button>
+                  {scanning && <button className="secondary-button" onClick={() => void requestScanCancellation()} disabled={cancelRequested}>{cancelRequested ? "Cancelando..." : "Cancelar indexação"}</button>}
                   <button className="primary-button" onClick={importFolder} disabled={scanning || selectingFolder}><FolderOpen size={17} /> {scanning ? "Indexando..." : selectingFolder ? "Selecionando..." : "Importar pasta"}</button>
                 </div>
               </div>
