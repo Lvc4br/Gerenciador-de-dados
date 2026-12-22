@@ -103,11 +103,9 @@ fn import_metadata_csv_inner(
     ].iter().all(|name| headers.contains_key(*name));
 
     if !is_title_metadata && !is_discrepancy {
-        connection.execute("DELETE FROM drawing_metadata WHERE source_file_id=?1", params![source_file_id])
-            .map_err(|e| e.to_string())?;
-        connection.execute("DELETE FROM drawing_discrepancies WHERE source_file_id=?1", params![source_file_id])
-            .map_err(|e| e.to_string())?;
-        return Ok(0);
+        return Err(
+            "Formato de CSV não reconhecido; os metadados existentes foram preservados.".into()
+        );
     }
 
     // A source file can change schema between imports; clear the other dataset first.
@@ -195,4 +193,61 @@ fn import_metadata_csv_inner(
         ).map_err(|e| e.to_string())?;
     }
     Ok(imported)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn unknown_csv_schema_preserves_previously_imported_metadata() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY);
+             INSERT INTO files(id) VALUES (1);"
+        ).unwrap();
+        ensure_schema(&connection).unwrap();
+
+        connection.execute(
+            "INSERT INTO drawing_metadata(source_file_id,source_row,raw_json)
+             VALUES (1,2,'{}')",
+            []
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO drawing_discrepancies(source_file_id,source_row,raw_json)
+             VALUES (1,2,'{}')",
+            []
+        ).unwrap();
+
+        let file_name = format!(
+            "ged-unknown-csv-{}-{}.csv",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(file_name);
+        fs::write(&path, "coluna_desconhecida\nvalor\n").unwrap();
+
+        let result = import_metadata_csv(&connection, 1, &path);
+        let _ = fs::remove_file(&path);
+
+        assert!(result.is_err(), "CSV não reconhecido deve retornar erro explícito");
+
+        let metadata_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM drawing_metadata WHERE source_file_id=1",
+            [],
+            |row| row.get(0)
+        ).unwrap();
+        let discrepancy_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM drawing_discrepancies WHERE source_file_id=1",
+            [],
+            |row| row.get(0)
+        ).unwrap();
+
+        assert_eq!(metadata_count, 1, "metadados de desenho devem ser preservados");
+        assert_eq!(discrepancy_count, 1, "divergências devem ser preservadas");
+    }
 }
