@@ -5,15 +5,29 @@ mod suggestions;
 use rusqlite::{backup::Backup, params, Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs::{File, Metadata}, io::Read, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tauri::{Emitter, Manager};
+use std::{fs::{File, Metadata}, io::Read, path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
 const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const SCAN_RUNNING: u8 = 0;
+const SCAN_CANCEL_REQUESTED: u8 = 1;
+const SCAN_FINALIZING: u8 = 2;
+const SCAN_CANCELLED_ERROR: &str = "GED_SCAN_CANCELLED";
+
+#[derive(Default)]
+struct ScanControl {
+    active: Mutex<Option<Arc<AtomicU8>>>,
+}
+
+fn scan_cancel_requested(state: &AtomicU8) -> bool {
+    state.load(Ordering::Acquire) == SCAN_CANCEL_REQUESTED
+}
 
 #[derive(Serialize)]
 struct ScanSummary {
     root: String,
+    cancelled: bool,
     indexed: u64,
     skipped: u64,
     errors: u64,
@@ -301,7 +315,8 @@ fn ensure_stable_file(
     Ok(())
 }
 
-fn hash_file_since(path: &Path, expected: &FileStamp) -> Result<(String, FileStamp), String> {
+fn hash_file_since(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
+    if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let opened = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
     if &opened != expected {
@@ -311,6 +326,7 @@ fn hash_file_since(path: &Path, expected: &FileStamp) -> Result<(String, FileSta
     let mut buffer = [0u8; 1024 * 1024];
     let mut bytes_read = 0u64;
     loop {
+        if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
         let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
         if read == 0 { break; }
         bytes_read += read as u64;
@@ -332,18 +348,20 @@ where
     }
 }
 
-fn hash_file_with_retry(path: &Path, expected: &FileStamp) -> Result<(String, FileStamp), String> {
-    let first = hash_file_since(path, expected);
+fn hash_file_with_retry(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
+    if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
+    let first = hash_file_since(path, expected, cancel_state);
     retry_once_if_file_changed(first, || {
+            if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
             let refreshed = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
             if refreshed.byte_size > MAX_FILE_SIZE {
                 return Err("O arquivo mudou e excede o limite de indexação; será ignorado na próxima varredura.".into());
             }
-            hash_file_since(path, &refreshed)
+            hash_file_since(path, &refreshed, cancel_state)
     })
 }
 
-fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSummary, String> {
+fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc<AtomicU8>) -> Result<ScanSummary, String> {
     let root = PathBuf::from(folder).canonicalize().map_err(|e| e.to_string())?;
     if !root.is_dir() { return Err("O caminho selecionado não é uma pasta.".into()); }
     let mut connection = open_database(&app)?;
@@ -364,6 +382,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
     let mut traversal_errors = 0u64;
 
     for entry_result in WalkDir::new(&root).follow_links(false) {
+        if scan_cancel_requested(&cancel_state) { break; }
         let entry = match entry_result {
             Ok(value) => value,
             Err(_) => { errors += 1; traversal_errors += 1; continue; }
@@ -398,8 +417,9 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
             continue;
         }
         let initial_stamp = FileStamp::from(&metadata);
-        let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp) {
+        let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp, &cancel_state) {
             Ok(value) => value,
+            Err(_) if scan_cancel_requested(&cancel_state) => break,
             Err(_) => { errors += 1; continue; }
         };
         let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
