@@ -1,5 +1,5 @@
 use rusqlite::{params, Connection};
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fs, fs::File, io::{BufRead, BufReader, Cursor, Read}, path::Path};
 
 fn cell<'a>(record: &'a csv::StringRecord, headers: &HashMap<String, usize>, name: &str) -> &'a str {
     headers.get(name).and_then(|index| record.get(*index)).unwrap_or("").trim()
@@ -77,16 +77,19 @@ fn import_metadata_csv_inner(
     source_file_id: i64,
     path: &Path,
 ) -> Result<usize, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let first_line = bytes.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
+    // Read only the header line to detect the delimiter. Stream the rest from disk.
+    let mut buffered = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut first_line = Vec::new();
+    buffered.read_until(b'\\n', &mut first_line).map_err(|e| e.to_string())?;
     let semicolons = first_line.iter().filter(|byte| **byte == b';').count();
     let commas = first_line.iter().filter(|byte| **byte == b',').count();
     let delimiter = if semicolons >= commas { b';' } else { b',' };
+    let source = Cursor::new(first_line).chain(buffered);
 
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
-        .from_reader(bytes.as_slice());
+        .from_reader(source);
     let headers_record = reader.headers().map_err(|e| e.to_string())?.clone();
     let headers: HashMap<String, usize> = headers_record.iter().enumerate()
         .map(|(index, name)| (name.trim_start_matches('\u{feff}').trim().to_lowercase(), index))
@@ -202,6 +205,43 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+
+    #[test]
+    fn imports_large_csv_incrementally_and_keeps_all_rows() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY);
+             INSERT INTO files(id) VALUES (1);"
+        ).unwrap();
+        ensure_schema(&connection).unwrap();
+
+        let file_name = format!(
+            "ged-streaming-csv-{}-{}.csv",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(file_name);
+        let mut csv_data = String::from(
+            "arquivo;ramo;candidato_a_titulo;rodovia;trecho;escala;desenho_artesp;desenho_interno\\n"
+        );
+        for index in 0..10_000 {
+            csv_data.push_str(&format!(
+                "desenho-{index:05}.dwg;A;Titulo {index};SP-001;Trecho;1:100;ART-{index};INT-{index}\\n"
+            ));
+        }
+        fs::write(&path, csv_data).unwrap();
+
+        let imported = import_metadata_csv(&connection, 1, &path).unwrap();
+        let _ = fs::remove_file(&path);
+        let stored: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM drawing_metadata WHERE source_file_id=1",
+            [], |row| row.get(0)
+        ).unwrap();
+
+        assert_eq!(imported, 10_000);
+        assert_eq!(stored, 10_000);
+    }
 
     #[test]
     fn unknown_csv_schema_preserves_previously_imported_metadata() {
