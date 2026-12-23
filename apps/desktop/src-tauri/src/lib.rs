@@ -1520,12 +1520,16 @@ mod backup_tests {
         let new_rows: i64 = connection.query_row(
             "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
         ).expect("count new file");
+        let original_last_seen: Option<i64> = connection.query_row(
+            "SELECT last_seen_scan_id FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original scan marker");
         let run_status: String = connection.query_row(
             "SELECT status FROM scan_runs WHERE id=1", [], |row| row.get(0)
         ).expect("read scan run");
 
         assert_eq!(original_status, "indexed", "catalog changes must roll back");
         assert_eq!(new_rows, 0, "new catalog rows must roll back");
+        assert_eq!(original_last_seen, None, "existing file scan markers must roll back");
         assert_eq!(run_status, "running", "the outer error handler must still be able to mark the run as error");
         record_failed_scan(&connection, 1).expect("record failed scan after rollback");
         let failed_status: String = connection.query_row(
