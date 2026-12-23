@@ -631,7 +631,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
                     |row| row.get::<_, i64>(0)
                 ) {
                     Ok(file_id) => {
-                        if csv_metadata::import_metadata_csv(&transaction, file_id, path).is_err() {
+                        if csv_metadata::import_metadata_csv(&transaction, file_id, &root, path).is_err() {
                             errors += 1;
                         }
                     }
