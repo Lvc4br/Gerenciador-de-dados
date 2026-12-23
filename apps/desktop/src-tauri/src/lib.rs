@@ -319,6 +319,27 @@ fn ensure_stable_file(
     Ok(())
 }
 
+fn hash_reader_with_cancel<R: Read>(reader: &mut R, cancel_state: &AtomicU8) -> Result<(String, u64), String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    let mut bytes_read = 0u64;
+    loop {
+        if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
+        let read = reader.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 { break; }
+        bytes_read += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    Ok((format!("{:x}", hasher.finalize()), bytes_read))
+}
+
+fn cancellable_entries<I>(entries: I, cancel_state: Arc<AtomicU8>) -> impl Iterator<Item = I::Item>
+where
+    I: IntoIterator,
+{
+    entries.into_iter().take_while(move |_| !scan_cancel_requested(&cancel_state))
+}
+
 fn hash_file_since(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
     if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
     let mut file = File::open(path).map_err(|e| e.to_string())?;
@@ -326,20 +347,11 @@ fn hash_file_since(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -
     if &opened != expected {
         return Err("O arquivo mudou antes da leitura; será reprocessado na próxima indexação.".into());
     }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    let mut bytes_read = 0u64;
-    loop {
-        if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
-        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 { break; }
-        bytes_read += read as u64;
-        hasher.update(&buffer[..read]);
-    }
+    let (hash, bytes_read) = hash_reader_with_cancel(&mut file, cancel_state)?;
     let after_handle = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
     let after_path = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
     ensure_stable_file(&opened, &after_handle, &after_path, bytes_read)?;
-    Ok((format!("{:x}", hasher.finalize()), opened))
+    Ok((hash, opened))
 }
 
 fn retry_once_if_file_changed<T, F>(first: Result<T, String>, retry: F) -> Result<T, String>
@@ -385,8 +397,10 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
     let mut visited = 0u64;
     let mut traversal_errors = 0u64;
 
-    for entry_result in WalkDir::new(&root).follow_links(false) {
-        if scan_cancel_requested(&cancel_state) { break; }
+    for entry_result in cancellable_entries(
+        WalkDir::new(&root).follow_links(false),
+        cancel_state.clone(),
+    ) {
         let entry = match entry_result {
             Ok(value) => value,
             Err(_) => { errors += 1; traversal_errors += 1; continue; }
@@ -1297,6 +1311,7 @@ pub fn run() {
 #[cfg(test)]
 mod backup_tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn scan_control_rejects_parallel_scan_and_releases_after_completion() {
@@ -1423,6 +1438,47 @@ mod backup_tests {
         assert!(is_scan_cancelled_error(SCAN_CANCELLED_ERROR));
         assert!(!is_scan_cancelled_error("Permissão negada."));
         assert!(!is_scan_cancelled_error("Falha de leitura do arquivo."));
+    }
+
+    #[test]
+    fn hash_reader_stops_when_cancellation_arrives_between_chunks() {
+        struct CancelAfterFirstRead<'a> {
+            inner: Cursor<Vec<u8>>,
+            state: &'a AtomicU8,
+            reads: usize,
+        }
+
+        impl Read for CancelAfterFirstRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.inner.read(buffer)?;
+                self.reads += 1;
+                if self.reads == 1 && count > 0 {
+                    self.state.store(SCAN_CANCEL_REQUESTED, Ordering::Release);
+                }
+                Ok(count)
+            }
+        }
+
+        let state = AtomicU8::new(SCAN_RUNNING);
+        let mut reader = CancelAfterFirstRead {
+            inner: Cursor::new(vec![7u8; 2 * 1024 * 1024]),
+            state: &state,
+            reads: 0,
+        };
+
+        let result = hash_reader_with_cancel(&mut reader, &state);
+        assert_eq!(result.unwrap_err(), SCAN_CANCELLED_ERROR);
+        assert_eq!(reader.reads, 1, "the second chunk must not be read after cancellation");
+    }
+
+    #[test]
+    fn cancellable_entry_iterator_stops_between_files() {
+        let state = Arc::new(AtomicU8::new(SCAN_RUNNING));
+        let mut entries = cancellable_entries(vec!["first.dwg", "second.dwg"], state.clone());
+
+        assert_eq!(entries.next(), Some("first.dwg"));
+        state.store(SCAN_CANCEL_REQUESTED, Ordering::Release);
+        assert_eq!(entries.next(), None, "the next file must not be processed after cancellation");
     }
 
     #[test]
