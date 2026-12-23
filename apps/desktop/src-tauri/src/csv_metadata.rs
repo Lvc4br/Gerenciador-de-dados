@@ -1,5 +1,5 @@
 use rusqlite::{params, Connection};
-use std::{collections::HashMap, fs, fs::File, io::{BufRead, BufReader, Cursor, Read}, path::Path};
+use std::{collections::HashMap, fs, io::{BufRead, BufReader, Cursor, Read}, path::Path};
 
 fn cell<'a>(record: &'a csv::StringRecord, headers: &HashMap<String, usize>, name: &str) -> &'a str {
     headers.get(name).and_then(|index| record.get(*index)).unwrap_or("").trim()
@@ -54,10 +54,11 @@ pub fn ensure_schema(connection: &Connection) -> Result<(), String> {
 pub fn import_metadata_csv(
     connection: &Connection,
     source_file_id: i64,
+    root: &Path,
     path: &Path,
 ) -> Result<usize, String> {
     connection.execute_batch("SAVEPOINT ged_csv_import").map_err(|e| e.to_string())?;
-    let result = import_metadata_csv_inner(connection, source_file_id, path);
+    let result = import_metadata_csv_inner(connection, source_file_id, root, path);
     match result {
         Ok(imported) => {
             connection.execute_batch("RELEASE SAVEPOINT ged_csv_import").map_err(|e| e.to_string())?;
@@ -75,10 +76,11 @@ pub fn import_metadata_csv(
 fn import_metadata_csv_inner(
     connection: &Connection,
     source_file_id: i64,
+    root: &Path,
     path: &Path,
 ) -> Result<usize, String> {
     // Read only the header line to detect the delimiter. Stream the rest from disk.
-    let mut buffered = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut buffered = BufReader::new(super::open_scanned_file(root, path)?);
     let mut first_line = Vec::new();
     buffered.read_until(b'\n', &mut first_line).map_err(|e| e.to_string())?;
     let semicolons = first_line.iter().filter(|byte| **byte == b';').count();
@@ -232,7 +234,7 @@ mod tests {
         }
         fs::write(&path, csv_data).unwrap();
 
-        let imported = import_metadata_csv(&connection, 1, &path).unwrap();
+        let imported = import_metadata_csv(&connection, 1, path.parent().expect("fixture parent"), &path).unwrap();
         let _ = fs::remove_file(&path);
         let stored: i64 = connection.query_row(
             "SELECT COUNT(*) FROM drawing_metadata WHERE source_file_id=1",
