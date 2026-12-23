@@ -80,8 +80,25 @@ fn finalize_scan_transaction(
     scan_id: i64,
     traversal_errors: u64,
 ) -> Result<(u64, u64), String> {
-    let (missing, duplicate_hash_groups) =
-        finalize_scan_transaction(transaction, root_id, scan_id, traversal_errors)?;
+    if traversal_errors == 0 {
+        transaction.execute(
+            "UPDATE files SET status='missing' WHERE root_id=?1 AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?2)",
+            params![root_id, scan_id]
+        ).map_err(|e| e.to_string())?;
+    }
+    let missing: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
+        params![root_id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    let duplicate_hash_groups: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
+        [], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    transaction.execute(
+        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
+        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
+    ).map_err(|e| e.to_string())?;
+    transaction.commit().map_err(|e| e.to_string())?;
     Ok((missing, duplicate_hash_groups))
 }
 
@@ -578,25 +595,8 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
         });
     }
 
-    if traversal_errors == 0 {
-        transaction.execute(
-            "UPDATE files SET status='missing' WHERE root_id=?1 AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?2)",
-            params![root_id, scan_id]
-        ).map_err(|e| e.to_string())?;
-    }
-    let missing: u64 = transaction.query_row(
-        "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
-        params![root_id], |row| row.get(0)
-    ).map_err(|e| e.to_string())?;
-    let duplicate_hash_groups: u64 = transaction.query_row(
-        "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
-        [], |row| row.get(0)
-    ).map_err(|e| e.to_string())?;
-    transaction.execute(
-        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
-        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
-    ).map_err(|e| e.to_string())?;
-    transaction.commit().map_err(|e| e.to_string())?;
+    let (missing, duplicate_hash_groups) =
+        finalize_scan_transaction(transaction, root_id, scan_id, traversal_errors)?;
 
     Ok(ScanSummary {
         root: root.to_string_lossy().to_string(), cancelled: false, indexed, skipped, errors,
