@@ -1411,6 +1411,73 @@ mod backup_tests {
     }
 
     #[test]
+    fn failed_scan_rolls_back_catalog_changes_and_records_error_status() {
+        let connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+             INSERT INTO files(id, status) VALUES (1, 'indexed');"
+        ).expect("create fixture schema");
+
+        {
+            let transaction = connection.unchecked_transaction().expect("begin scan transaction");
+            transaction.execute("UPDATE files SET status='missing' WHERE id=1", [])
+                .expect("simulate attempted reconciliation");
+            transaction.execute("INSERT INTO files(id, status) VALUES (2, 'indexed')", [])
+                .expect("simulate new index entry");
+            // Dropping the uncommitted transaction models an unexpected scan error.
+        }
+
+        record_failed_scan(&connection, 1).expect("record failed scan");
+
+        let original_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original row");
+        let inserted_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("count rolled-back row");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read failed scan status");
+
+        assert_eq!(original_status, "indexed", "failed scans must roll back catalog changes");
+        assert_eq!(inserted_rows, 0, "failed scans must discard new catalog entries");
+        assert_eq!(run_status, "error");
+        assert!(finished_at.is_some(), "failed runs must have a finish timestamp");
+    }
+
+    #[test]
+    fn failed_scan_does_not_overwrite_an_existing_terminal_status() {
+        let connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status, finished_at) VALUES
+                (1, 'completed', 'completed-at'),
+                (2, 'partial', 'partial-at'),
+                (3, 'cancelled', 'cancelled-at'),
+                (4, 'error', 'error-at');"
+        ).expect("create fixture schema");
+
+        for (id, expected_status, expected_finished_at) in [
+            (1_i64, "completed", "completed-at"),
+            (2_i64, "partial", "partial-at"),
+            (3_i64, "cancelled", "cancelled-at"),
+            (4_i64, "error", "error-at"),
+        ] {
+            record_failed_scan(&connection, id).expect("record failed scan without overwriting terminal state");
+            let (status, finished_at): (String, Option<String>) = connection.query_row(
+                "SELECT status, finished_at FROM scan_runs WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?))
+            ).expect("read terminal scan state");
+            assert_eq!(status, expected_status);
+            assert_eq!(finished_at.as_deref(), Some(expected_finished_at));
+        }
+    }
+
+    #[test]
     fn cancelled_scan_rolls_back_catalog_changes_and_records_terminal_status() {
         let mut connection = Connection::open_in_memory().expect("open test database");
         connection.execute_batch(
