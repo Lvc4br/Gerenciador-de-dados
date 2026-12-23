@@ -80,7 +80,7 @@ fn import_metadata_csv_inner(
     // Read only the header line to detect the delimiter. Stream the rest from disk.
     let mut buffered = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
     let mut first_line = Vec::new();
-    buffered.read_until(b'\\n', &mut first_line).map_err(|e| e.to_string())?;
+    buffered.read_until(b'\n', &mut first_line).map_err(|e| e.to_string())?;
     let semicolons = first_line.iter().filter(|byte| **byte == b';').count();
     let commas = first_line.iter().filter(|byte| **byte == b',').count();
     let delimiter = if semicolons >= commas { b';' } else { b',' };
