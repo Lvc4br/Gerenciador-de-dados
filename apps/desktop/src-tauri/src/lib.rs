@@ -20,6 +20,50 @@ struct ScanControl {
     active: Mutex<Option<Arc<AtomicU8>>>,
 }
 
+fn acquire_scan_slot(active: &Mutex<Option<Arc<AtomicU8>>>) -> Result<Arc<AtomicU8>, String> {
+    let mut active = active.lock()
+        .map_err(|_| "Não foi possível verificar a indexação ativa.".to_string())?;
+    if active.is_some() {
+        return Err("Já existe uma indexação em andamento.".into());
+    }
+    let cancel_state = Arc::new(AtomicU8::new(SCAN_RUNNING));
+    *active = Some(cancel_state.clone());
+    Ok(cancel_state)
+}
+
+fn release_scan_slot(
+    active: &Mutex<Option<Arc<AtomicU8>>>,
+    cancel_state: &Arc<AtomicU8>,
+) -> Result<(), String> {
+    let mut active = active.lock()
+        .map_err(|_| "Não foi possível liberar o controle da indexação.".to_string())?;
+    if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, cancel_state)) {
+        *active = None;
+    }
+    Ok(())
+}
+
+fn record_cancelled_scan(
+    connection: &Connection,
+    scan_id: i64,
+    root_id: i64,
+) -> Result<(u64, u64), String> {
+    connection.execute(
+        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status='cancelled' WHERE id=?1",
+        params![scan_id]
+    ).map_err(|e| e.to_string())?;
+
+    let missing: u64 = connection.query_row(
+        "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
+        params![root_id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    let duplicate_hash_groups: u64 = connection.query_row(
+        "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
+        [], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    Ok((missing, duplicate_hash_groups))
+}
+
 fn scan_cancel_requested(state: &AtomicU8) -> bool {
     state.load(Ordering::Acquire) == SCAN_CANCEL_REQUESTED
 }
@@ -486,18 +530,8 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
     }
     if cancel_state.compare_exchange(SCAN_RUNNING, SCAN_FINALIZING, Ordering::AcqRel, Ordering::Acquire).is_err() {
         drop(transaction);
-        connection.execute(
-            "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status='cancelled' WHERE id=?1",
-            params![scan_id]
-        ).map_err(|e| e.to_string())?;
-        let missing: u64 = connection.query_row(
-            "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
-            params![root_id], |row| row.get(0)
-        ).map_err(|e| e.to_string())?;
-        let duplicate_hash_groups: u64 = connection.query_row(
-            "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
-            [], |row| row.get(0)
-        ).map_err(|e| e.to_string())?;
+        let (missing, duplicate_hash_groups) =
+            record_cancelled_scan(&connection, scan_id, root_id)?;
         return Ok(ScanSummary {
             root: root.to_string_lossy().to_string(), cancelled: true, indexed: 0, skipped: 0,
             errors: 0, missing, reconciliation_complete: false, duplicate_hash_groups
@@ -537,24 +571,13 @@ async fn scan_folder(
     state: State<'_, ScanControl>,
     folder: String,
 ) -> Result<ScanSummary, String> {
-    let cancel_state = Arc::new(AtomicU8::new(SCAN_RUNNING));
-    {
-        let mut active = state.active.lock().map_err(|_| "Não foi possível verificar a indexação ativa.".to_string())?;
-        if active.is_some() {
-            return Err("Já existe uma indexação em andamento.".into());
-        }
-        *active = Some(cancel_state.clone());
-    }
-
+    let cancel_state = acquire_scan_slot(&state.active)?;
     let worker_state = cancel_state.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         scan_folder_blocking(app, folder, worker_state)
     }).await.map_err(|error| error.to_string());
 
-    let mut active = state.active.lock().map_err(|_| "Não foi possível liberar o controle da indexação.".to_string())?;
-    if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &cancel_state)) {
-        *active = None;
-    }
+    release_scan_slot(&state.active, &cancel_state)?;
     result?
 }
 
@@ -1314,29 +1337,30 @@ mod backup_tests {
     use std::io::Cursor;
 
     #[test]
-    fn scan_control_rejects_parallel_scan_and_releases_after_completion() {
-        let control = ScanControl::default();
-        let first = Arc::new(AtomicU8::new(SCAN_RUNNING));
+    fn scan_control_rejects_simultaneous_scans_and_releases_after_completion() {
+        let active = Arc::new(Mutex::new(None));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
 
-        {
-            let mut active = control.active.lock().expect("lock scan control");
-            assert!(active.is_none());
-            *active = Some(first.clone());
+        for _ in 0..2 {
+            let active = active.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                acquire_scan_slot(&active)
+            }));
         }
-        {
-            let active = control.active.lock().expect("lock scan control");
-            assert!(active.is_some(), "a second scan must be rejected while one is active");
-        }
-        {
-            let mut active = control.active.lock().expect("lock scan control");
-            if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &first)) {
-                *active = None;
-            }
-        }
-        {
-            let active = control.active.lock().expect("lock scan control");
-            assert!(active.is_none(), "a new scan may start after the previous one releases its slot");
-        }
+
+        barrier.wait();
+        let results: Vec<_> = workers.into_iter()
+            .map(|worker| worker.join().expect("scan contender thread"))
+            .collect();
+        let successful: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(successful.len(), 1, "exactly one simultaneous scan may acquire the slot");
+
+        release_scan_slot(&active, &successful[0]).expect("release active scan slot");
+        let next = acquire_scan_slot(&active).expect("a new scan may start after completion");
+        release_scan_slot(&active, &next).expect("release next scan slot");
     }
 
     #[test]
@@ -1345,29 +1369,36 @@ mod backup_tests {
         connection.execute_batch(
             "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
              INSERT INTO scan_runs(id, status) VALUES (1, 'running');
-             CREATE TABLE files(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
-             INSERT INTO files(id, status) VALUES (1, 'indexed');"
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL);
+             INSERT INTO files(id, root_id, status, sha256) VALUES (1, 7, 'indexed', 'original-hash');"
         ).expect("create fixture schema");
 
         {
             let transaction = connection.transaction().expect("begin scan transaction");
-            transaction.execute("UPDATE files SET status='missing' WHERE id=1", []).expect("simulate reconciliation");
-            transaction.execute("INSERT INTO files(id, status) VALUES (2, 'indexed')", []).expect("simulate new index entry");
+            transaction.execute("UPDATE files SET status='missing' WHERE id=1", []).expect("simulate attempted reconciliation");
+            transaction.execute(
+                "INSERT INTO files(id, root_id, status, sha256) VALUES (2, 7, 'indexed', 'new-hash')",
+                []
+            ).expect("simulate new index entry");
         }
 
-        connection.execute(
-            "UPDATE scan_runs SET status='cancelled', finished_at=CURRENT_TIMESTAMP WHERE id=1",
-            []
-        ).expect("record cancellation");
+        let (missing, duplicate_groups) =
+            record_cancelled_scan(&connection, 1, 7).expect("record cancellation through production helper");
 
-        let original_status: String = connection.query_row("SELECT status FROM files WHERE id=1", [], |row| row.get(0)).expect("read original row");
-        let inserted_rows: i64 = connection.query_row("SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)).expect("count rolled-back row");
+        let original_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original row");
+        let inserted_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("count rolled-back row");
         let (run_status, finished_at): (String, Option<String>) = connection.query_row(
             "SELECT status, finished_at FROM scan_runs WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?))
         ).expect("read scan status");
 
         assert_eq!(original_status, "indexed", "rollback must preserve pre-scan catalog state");
         assert_eq!(inserted_rows, 0, "rollback must discard newly indexed files");
+        assert_eq!(missing, 0, "cancelled scans must not mark existing files as missing");
+        assert_eq!(duplicate_groups, 0);
         assert_eq!(run_status, "cancelled");
         assert!(finished_at.is_some(), "cancelled runs must have a finish timestamp");
     }
