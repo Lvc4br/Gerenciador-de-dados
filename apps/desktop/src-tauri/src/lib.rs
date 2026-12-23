@@ -1777,6 +1777,40 @@ mod backup_tests {
         assert!(!retried);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scanned_file_open_rejects_symlink_paths() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("ged-symlink-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let target = root.join("target.txt");
+        let link = root.join("link.txt");
+        std::fs::write(&target, b"safe fixture").expect("write target");
+        symlink(&target, &link).expect("create symlink");
+
+        let result = open_scanned_file(&root, &link);
+        assert!(result.is_err(), "symlink paths must be rejected");
+        std::fs::remove_dir_all(&root).expect("remove fixture directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanned_file_validation_rejects_paths_outside_root() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("ged-symlink-outside-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        let outside = base.join("outside.txt");
+        let link = root.join("outside-link.txt");
+        std::fs::write(&outside, b"outside fixture").expect("write outside target");
+        symlink(&outside, &link).expect("create outside symlink");
+
+        let result = validate_scanned_path(&root, &link);
+        assert!(result.is_err(), "paths resolving outside root must be rejected");
+        std::fs::remove_dir_all(&base).expect("remove fixture directory");
+    }
+
     #[test]
     fn hash_file_since_returns_sha256_for_a_stable_file() {
         let path = std::env::temp_dir().join(format!(
@@ -1787,7 +1821,7 @@ mod backup_tests {
         std::fs::write(&path, b"stable fixture").expect("write fixture");
         let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
         let cancel_state = AtomicU8::new(SCAN_RUNNING);
-        let (result, verified_stamp) = hash_file_with_retry(&path, &stamp, &cancel_state).expect("hash stable file");
+        let (result, verified_stamp) = hash_file_with_retry(path.parent().expect("fixture parent"), &path, &stamp, &cancel_state).expect("hash stable file");
         assert_eq!(result, format!("{:x}", Sha256::digest(b"stable fixture")));
         assert_eq!(verified_stamp, stamp);
         std::fs::remove_file(path).expect("remove fixture");
@@ -1847,7 +1881,7 @@ mod backup_tests {
         std::fs::write(&path, b"cancel fixture").expect("write fixture");
         let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
         let cancel_state = AtomicU8::new(SCAN_CANCEL_REQUESTED);
-        let result = hash_file_since(&path, &stamp, &cancel_state);
+        let result = hash_file_since(path.parent().expect("fixture parent"), &path, &stamp, &cancel_state);
         let _ = std::fs::remove_file(path);
         assert_eq!(result.unwrap_err(), SCAN_CANCELLED_ERROR);
     }
