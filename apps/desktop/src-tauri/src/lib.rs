@@ -5,7 +5,7 @@ mod suggestions;
 use rusqlite::{backup::Backup, params, Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs::{File, Metadata}, io::Read, path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{fs::{File, Metadata, OpenOptions}, io::Read, path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
@@ -441,16 +441,68 @@ where
     entries.into_iter().take_while(move |_| !scan_cancel_requested(&cancel_state))
 }
 
-fn hash_file_since(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
+fn validate_scanned_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("O item deixou de ser um arquivo regular; links simbólicos não são indexados.".into());
+    }
+    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+    if !canonical.starts_with(root) {
+        return Err("O caminho do arquivo saiu da pasta selecionada; leitura bloqueada.".into());
+    }
+    Ok(canonical)
+}
+
+fn open_scanned_file(root: &Path, path: &Path) -> Result<File, String> {
+    validate_scanned_path(root, path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the final path component itself if it is a reparse point,
+        // allowing us to reject it instead of following it.
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let opened_metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !opened_metadata.is_file() {
+        return Err("O item aberto não é um arquivo regular.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if opened_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Links simbólicos e pontos de nova análise não são indexados.".into());
+        }
+    }
+
+    validate_scanned_path(root, path)?;
+    Ok(file)
+}
+
+fn hash_file_since(root: &Path, path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
     if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut file = open_scanned_file(root, path)?;
     let opened = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
     if &opened != expected {
         return Err("O arquivo mudou antes da leitura; será reprocessado na próxima indexação.".into());
     }
     let (hash, bytes_read) = hash_reader_with_cancel(&mut file, cancel_state)?;
     let after_handle = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
-    let after_path = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
+    let after_path_metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    validate_scanned_path(root, path)?;
+    let after_path = FileStamp::from(&after_path_metadata);
     ensure_stable_file(&opened, &after_handle, &after_path, bytes_read)?;
     Ok((hash, opened))
 }
@@ -465,16 +517,18 @@ where
     }
 }
 
-fn hash_file_with_retry(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
+fn hash_file_with_retry(root: &Path, path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
     if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
-    let first = hash_file_since(path, expected, cancel_state);
+    let first = hash_file_since(root, path, expected, cancel_state);
     retry_once_if_file_changed(first, || {
             if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
-            let refreshed = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
+            let refreshed_metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            validate_scanned_path(root, path)?;
+            let refreshed = FileStamp::from(&refreshed_metadata);
             if refreshed.byte_size > MAX_FILE_SIZE {
                 return Err("O arquivo mudou e excede o limite de indexação; será ignorado na próxima varredura.".into());
             }
-            hash_file_since(path, &refreshed, cancel_state)
+            hash_file_since(root, path, &refreshed, cancel_state)
     })
 }
 
@@ -516,7 +570,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
             });
         }
         let path = entry.path();
-        let metadata = match path.metadata() {
+        let metadata = match std::fs::symlink_metadata(path) {
             Ok(value) => value,
             Err(_) => { errors += 1; traversal_errors += 1; continue; }
         };
@@ -537,7 +591,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
             continue;
         }
         let initial_stamp = FileStamp::from(&metadata);
-        let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp, &cancel_state) {
+        let (hash, indexed_stamp) = match hash_file_with_retry(&root, path, &initial_stamp, &cancel_state) {
             Ok(value) => value,
             Err(error) if is_scan_cancelled_error(&error) => break,
             Err(_) => { errors += 1; continue; }
@@ -981,17 +1035,21 @@ fn extract_pdf_text_blocking(app: tauri::AppHandle, file_id: i64) -> Result<serd
         return Err("A extração de conteúdo está disponível apenas para arquivos PDF.".into());
     }
     let file_path = PathBuf::from(root_path).join(relative_path);
-    let metadata = std::fs::metadata(&file_path).map_err(|e| format!("Não foi possível acessar o PDF: {e}"))?;
+    let pdf_root = PathBuf::from(&root_path).canonicalize().map_err(|e| format!("Pasta de origem do PDF indisponível: {e}"))?;
+    validate_scanned_path(&pdf_root, &file_path).map_err(|e| format!("Caminho do PDF recusado: {e}"))?;
+    let metadata = std::fs::symlink_metadata(&file_path).map_err(|e| format!("Não foi possível acessar o PDF: {e}"))?;
     if metadata.len() > MAX_PDF_BYTES {
         return Err("PDF excede o limite de 200 MB para extração.".into());
     }
-    let (current_hash, _) = hash_file_with_retry(Path::new(&file_path), &FileStamp::from(&metadata), &AtomicU8::new(SCAN_RUNNING))?;
+    let (current_hash, _) = hash_file_with_retry(&pdf_root, Path::new(&file_path), &FileStamp::from(&metadata), &AtomicU8::new(SCAN_RUNNING))?;
     if current_hash != expected_hash {
         return Err("O PDF foi alterado desde a última varredura. Execute uma nova indexação antes de extrair.".into());
     }
     let path_string = file_path.to_string_lossy().to_string();
+    validate_scanned_path(&pdf_root, &file_path).map_err(|e| format!("Caminho do PDF mudou antes da extração: {e}"))?;
     let pages = pdf_extract::extract_text_by_pages(&path_string)
         .map_err(|e| format!("Não foi possível extrair o texto do PDF: {e}"))?;
+    validate_scanned_path(&pdf_root, &file_path).map_err(|e| format!("Caminho do PDF mudou durante a extração: {e}"))?;
     if pages.len() > 5000 {
         return Err("PDF excede o limite de 5.000 páginas para extração.".into());
     }
