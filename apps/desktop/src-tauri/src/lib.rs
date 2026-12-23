@@ -79,6 +79,7 @@ fn finalize_scan_transaction(
     root_id: i64,
     scan_id: i64,
     traversal_errors: u64,
+    scan_errors: u64,
 ) -> Result<(u64, u64), String> {
     if traversal_errors == 0 {
         transaction.execute(
@@ -96,7 +97,7 @@ fn finalize_scan_transaction(
     ).map_err(|e| e.to_string())?;
     transaction.execute(
         "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
-        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
+        params![if scan_errors == 0 { "completed" } else { "partial" }, scan_id]
     ).map_err(|e| e.to_string())?;
     transaction.commit().map_err(|e| e.to_string())?;
     Ok((missing, duplicate_hash_groups))
@@ -596,7 +597,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
     }
 
     let (missing, duplicate_hash_groups) =
-        finalize_scan_transaction(transaction, root_id, scan_id, traversal_errors)?;
+        finalize_scan_transaction(transaction, root_id, scan_id, traversal_errors, errors)?;
 
     Ok(ScanSummary {
         root: root.to_string_lossy().to_string(), cancelled: false, indexed, skipped, errors,
@@ -1504,7 +1505,7 @@ mod backup_tests {
 
         let transaction = connection.transaction().expect("begin scan transaction");
         let (missing, duplicate_groups) =
-            finalize_scan_transaction(transaction, 7, 1, 0).expect("finalize successful scan");
+            finalize_scan_transaction(transaction, 7, 1, 0, 0).expect("finalize successful scan");
 
         let stale_status: String = connection.query_row(
             "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
@@ -1538,7 +1539,7 @@ mod backup_tests {
 
         let transaction = connection.transaction().expect("begin scan transaction");
         let (missing, _) =
-            finalize_scan_transaction(transaction, 7, 1, 1).expect("finalize partial scan");
+            finalize_scan_transaction(transaction, 7, 1, 1, 1).expect("finalize partial scan");
 
         let file_status: String = connection.query_row(
             "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
@@ -1551,6 +1552,36 @@ mod backup_tests {
         assert_eq!(missing, 0);
         assert_eq!(file_status, "indexed", "partial scans must not reconcile unseen files");
         assert_eq!(run_status, "partial");
+        assert!(finished_at.is_some(), "partial scan must have a finish timestamp");
+    }
+
+    #[test]
+    fn file_processing_errors_mark_scan_partial_without_disabling_safe_reconciliation() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES
+                (1, 7, 'error', 'processed-error', 1),
+                (2, 7, 'indexed', 'unseen-hash', NULL);"
+        ).expect("create file-processing-error fixture");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        let (missing, _) =
+            finalize_scan_transaction(transaction, 7, 1, 0, 1).expect("finalize scan with file error");
+
+        let unseen_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("read unseen file status");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read partially successful scan");
+
+        assert_eq!(missing, 1, "complete traversal may still reconcile unseen files");
+        assert_eq!(unseen_status, "missing");
+        assert_eq!(run_status, "partial", "any per-file processing error must prevent completed status");
         assert!(finished_at.is_some(), "partial scan must have a finish timestamp");
     }
 
@@ -1576,7 +1607,7 @@ mod backup_tests {
             []
         ).expect("simulate new indexed file");
 
-        let result = finalize_scan_transaction(transaction, 7, 1, 0);
+        let result = finalize_scan_transaction(transaction, 7, 1, 0, 0);
         assert!(result.is_err(), "injected terminal-status failure must abort finalization");
 
         let original_status: String = connection.query_row(
