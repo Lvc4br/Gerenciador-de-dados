@@ -74,6 +74,17 @@ fn record_cancelled_scan(
     Ok((missing, duplicate_hash_groups))
 }
 
+fn finalize_scan_transaction(
+    transaction: rusqlite::Transaction<'_>,
+    root_id: i64,
+    scan_id: i64,
+    traversal_errors: u64,
+) -> Result<(u64, u64), String> {
+    let (missing, duplicate_hash_groups) =
+        finalize_scan_transaction(transaction, root_id, scan_id, traversal_errors)?;
+    Ok((missing, duplicate_hash_groups))
+}
+
 fn scan_cancel_requested(state: &AtomicU8) -> bool {
     state.load(Ordering::Acquire) == SCAN_CANCEL_REQUESTED
 }
@@ -1476,6 +1487,51 @@ mod backup_tests {
             assert_eq!(status, expected_status);
             assert_eq!(finished_at.as_deref(), Some(expected_finished_at));
         }
+    }
+
+    #[test]
+    fn finalization_failure_rolls_back_catalog_and_keeps_run_running_for_error_handler() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES (1, 7, 'indexed', 'old-hash', NULL);
+             CREATE TRIGGER reject_scan_completion BEFORE UPDATE OF status ON scan_runs
+             WHEN NEW.status IN ('completed', 'partial')
+             BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END;"
+        ).expect("create fixture schema and failure trigger");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        transaction.execute(
+            "UPDATE files SET status='indexed', last_seen_scan_id=1 WHERE id=1", []
+        ).expect("simulate scan catalog mutation");
+        transaction.execute(
+            "INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES (2, 7, 'indexed', 'new-hash', 1)",
+            []
+        ).expect("simulate new indexed file");
+
+        let result = finalize_scan_transaction(transaction, 7, 1, 0);
+        assert!(result.is_err(), "injected terminal-status failure must abort finalization");
+
+        let original_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original file");
+        let new_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("count new file");
+        let run_status: String = connection.query_row(
+            "SELECT status FROM scan_runs WHERE id=1", [], |row| row.get(0)
+        ).expect("read scan run");
+
+        assert_eq!(original_status, "indexed", "catalog changes must roll back");
+        assert_eq!(new_rows, 0, "new catalog rows must roll back");
+        assert_eq!(run_status, "running", "the outer error handler must still be able to mark the run as error");
+        record_failed_scan(&connection, 1).expect("record failed scan after rollback");
+        let failed_status: String = connection.query_row(
+            "SELECT status FROM scan_runs WHERE id=1", [], |row| row.get(0)
+        ).expect("read failed run");
+        assert_eq!(failed_status, "error");
     }
 
     #[test]
