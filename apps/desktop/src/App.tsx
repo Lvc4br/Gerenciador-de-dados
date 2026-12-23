@@ -793,6 +793,7 @@ function App() {
         <header className="topbar">
           <div className="breadcrumbs"><span>GED</span><ChevronRight size={14} /><b>{section}</b></div>
           <div className="top-actions">
+            {scanning && <button className="secondary-button" onClick={() => void requestScanCancellation()} disabled={cancelRequested}>{cancelRequested ? "Cancelando..." : "Cancelar indexação"}</button>}
             <label className="global-search"><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Buscar projetos, desenhos, códigos..." /><kbd>Ctrl K</kbd></label>
             <button className="icon-button" aria-label="Notificações"><Bell size={18} /></button>
             <div className="avatar">EN</div>
@@ -808,7 +809,6 @@ function App() {
                 <div className="dashboard-actions">
                   <button className="secondary-button" onClick={() => void createBackup()} disabled={scanning}><Archive size={16} /> Backup</button>
                   <button className="secondary-button" onClick={() => void restoreBackup()} disabled={scanning}><ShieldCheck size={16} /> Restaurar</button>
-                  {scanning && <button className="secondary-button" onClick={() => void requestScanCancellation()} disabled={cancelRequested}>{cancelRequested ? "Cancelando..." : "Cancelar indexação"}</button>}
                   <button className="primary-button" onClick={importFolder} disabled={scanning || selectingFolder}><FolderOpen size={17} /> {scanning ? "Indexando..." : selectingFolder ? "Selecionando..." : "Importar pasta"}</button>
                 </div>
               </div>
