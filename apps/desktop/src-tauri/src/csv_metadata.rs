@@ -1,6 +1,8 @@
 use rusqlite::{params, Connection};
 use std::{collections::HashMap, fs, io::{BufRead, BufReader, Cursor, Read}, path::Path};
 
+const MAX_CSV_HEADER_BYTES: usize = 64 * 1024;
+
 fn cell<'a>(record: &'a csv::StringRecord, headers: &HashMap<String, usize>, name: &str) -> &'a str {
     headers.get(name).and_then(|index| record.get(*index)).unwrap_or("").trim()
 }
@@ -80,9 +82,14 @@ fn import_metadata_csv_inner(
     path: &Path,
 ) -> Result<usize, String> {
     // Read only the header line to detect the delimiter. Stream the rest from disk.
-    let mut buffered = BufReader::new(super::open_scanned_file(root, path)?);
+    let buffered = BufReader::new(super::open_scanned_file(root, path)?);
+    let mut limited_header_reader = buffered.take((MAX_CSV_HEADER_BYTES + 1) as u64);
     let mut first_line = Vec::new();
-    buffered.read_until(b'\n', &mut first_line).map_err(|e| e.to_string())?;
+    limited_header_reader.read_until(b'\n', &mut first_line).map_err(|e| e.to_string())?;
+    let mut buffered = limited_header_reader.into_inner();
+    if first_line.len() > MAX_CSV_HEADER_BYTES {
+        return Err(format!("Cabeçalho CSV excede o limite de {MAX_CSV_HEADER_BYTES} bytes."));
+    }
     let semicolons = first_line.iter().filter(|byte| **byte == b';').count();
     let commas = first_line.iter().filter(|byte| **byte == b',').count();
     let delimiter = if semicolons >= commas { b';' } else { b',' };
@@ -243,6 +250,29 @@ mod tests {
 
         assert_eq!(imported, 10_000);
         assert_eq!(stored, 10_000);
+    }
+
+    #[test]
+    fn rejects_csv_with_oversized_header_before_streaming_rows() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY);
+             INSERT INTO files(id) VALUES (1);"
+        ).unwrap();
+        ensure_schema(&connection).unwrap();
+
+        let file_name = format!(
+            "ged-oversized-csv-header-{}-{}.csv",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(file_name);
+        fs::write(&path, vec![b'A'; MAX_CSV_HEADER_BYTES + 1024]).unwrap();
+
+        let result = import_metadata_csv(&connection, 1, path.parent().expect("fixture parent"), &path);
+        let _ = fs::remove_file(&path);
+
+        assert!(result.unwrap_err().contains("Cabeçalho CSV excede"));
     }
 
     #[test]
