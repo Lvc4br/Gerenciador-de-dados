@@ -56,19 +56,21 @@ fn record_cancelled_scan(
     scan_id: i64,
     root_id: i64,
 ) -> Result<(u64, u64), String> {
-    connection.execute(
+    let transaction = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+    transaction.execute(
         "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status='cancelled' WHERE id=?1",
         params![scan_id]
     ).map_err(|e| e.to_string())?;
 
-    let missing: u64 = connection.query_row(
+    let missing: u64 = transaction.query_row(
         "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
         params![root_id], |row| row.get(0)
     ).map_err(|e| e.to_string())?;
-    let duplicate_hash_groups: u64 = connection.query_row(
+    let duplicate_hash_groups: u64 = transaction.query_row(
         "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
         [], |row| row.get(0)
     ).map_err(|e| e.to_string())?;
+    transaction.commit().map_err(|e| e.to_string())?;
     Ok((missing, duplicate_hash_groups))
 }
 
@@ -571,20 +573,19 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
             params![root_id, scan_id]
         ).map_err(|e| e.to_string())?;
     }
-    transaction.commit().map_err(|e| e.to_string())?;
-    connection.execute(
-        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
-        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
-    ).map_err(|e| e.to_string())?;
-
-    let missing: u64 = connection.query_row(
+    let missing: u64 = transaction.query_row(
         "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
         params![root_id], |row| row.get(0)
     ).map_err(|e| e.to_string())?;
-    let duplicate_hash_groups: u64 = connection.query_row(
+    let duplicate_hash_groups: u64 = transaction.query_row(
         "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
         [], |row| row.get(0)
     ).map_err(|e| e.to_string())?;
+    transaction.execute(
+        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
+        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
+    ).map_err(|e| e.to_string())?;
+    transaction.commit().map_err(|e| e.to_string())?;
 
     Ok(ScanSummary {
         root: root.to_string_lossy().to_string(), cancelled: false, indexed, skipped, errors,
