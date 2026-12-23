@@ -5,15 +5,133 @@ mod suggestions;
 use rusqlite::{backup::Backup, params, Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs::{File, Metadata}, io::Read, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tauri::{Emitter, Manager};
+use std::{fs::{File, Metadata}, io::Read, path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
 const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const SCAN_RUNNING: u8 = 0;
+const SCAN_CANCEL_REQUESTED: u8 = 1;
+const SCAN_FINALIZING: u8 = 2;
+const SCAN_CANCELLED_ERROR: &str = "GED_SCAN_CANCELLED";
+
+#[derive(Default)]
+struct ScanControl {
+    active: Mutex<Option<Arc<AtomicU8>>>,
+}
+
+fn acquire_scan_slot(active: &Mutex<Option<Arc<AtomicU8>>>) -> Result<Arc<AtomicU8>, String> {
+    let mut active = active.lock()
+        .map_err(|_| "Não foi possível verificar a indexação ativa.".to_string())?;
+    if active.is_some() {
+        return Err("Já existe uma indexação em andamento.".into());
+    }
+    let cancel_state = Arc::new(AtomicU8::new(SCAN_RUNNING));
+    *active = Some(cancel_state.clone());
+    Ok(cancel_state)
+}
+
+fn release_scan_slot(
+    active: &Mutex<Option<Arc<AtomicU8>>>,
+    cancel_state: &Arc<AtomicU8>,
+) -> Result<(), String> {
+    let mut active = active.lock()
+        .map_err(|_| "Não foi possível liberar o controle da indexação.".to_string())?;
+    if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, cancel_state)) {
+        *active = None;
+    }
+    Ok(())
+}
+
+fn record_failed_scan(connection: &Connection, scan_id: i64) -> Result<(), String> {
+    connection.execute(
+        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status='error' WHERE id=?1 AND status='running'",
+        params![scan_id]
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn record_cancelled_scan(
+    connection: &Connection,
+    scan_id: i64,
+    root_id: i64,
+) -> Result<(u64, u64), String> {
+    let transaction = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+    transaction.execute(
+        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status='cancelled' WHERE id=?1",
+        params![scan_id]
+    ).map_err(|e| e.to_string())?;
+
+    let missing: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
+        params![root_id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    let duplicate_hash_groups: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
+        [], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok((missing, duplicate_hash_groups))
+}
+
+fn finalize_scan_transaction(
+    transaction: rusqlite::Transaction<'_>,
+    root_id: i64,
+    scan_id: i64,
+    traversal_errors: u64,
+) -> Result<(u64, u64), String> {
+    if traversal_errors == 0 {
+        transaction.execute(
+            "UPDATE files SET status='missing' WHERE root_id=?1 AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?2)",
+            params![root_id, scan_id]
+        ).map_err(|e| e.to_string())?;
+    }
+    let missing: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
+        params![root_id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    let duplicate_hash_groups: u64 = transaction.query_row(
+        "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
+        [], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    transaction.execute(
+        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
+        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
+    ).map_err(|e| e.to_string())?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok((missing, duplicate_hash_groups))
+}
+
+fn scan_cancel_requested(state: &AtomicU8) -> bool {
+    state.load(Ordering::Acquire) == SCAN_CANCEL_REQUESTED
+}
+
+fn request_scan_cancellation(state: &AtomicU8) -> Result<(), &'static str> {
+    state.compare_exchange(
+        SCAN_RUNNING, SCAN_CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire
+    ).map(|_| ()).map_err(|current| {
+        if current == SCAN_FINALIZING {
+            "A indexação já está finalizando e não pode mais ser cancelada."
+        } else {
+            "O cancelamento já foi solicitado."
+        }
+    })
+}
+
+fn begin_scan_finalization(state: &AtomicU8) -> bool {
+    state.compare_exchange(
+        SCAN_RUNNING, SCAN_FINALIZING, Ordering::AcqRel, Ordering::Acquire
+    ).is_ok()
+}
+
+fn is_scan_cancelled_error(error: &str) -> bool {
+    error == SCAN_CANCELLED_ERROR
+}
 
 #[derive(Serialize)]
 struct ScanSummary {
     root: String,
+    cancelled: bool,
     indexed: u64,
     skipped: u64,
     errors: u64,
@@ -301,25 +419,39 @@ fn ensure_stable_file(
     Ok(())
 }
 
-fn hash_file_since(path: &Path, expected: &FileStamp) -> Result<(String, FileStamp), String> {
+fn hash_reader_with_cancel<R: Read>(reader: &mut R, cancel_state: &AtomicU8) -> Result<(String, u64), String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    let mut bytes_read = 0u64;
+    loop {
+        if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
+        let read = reader.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 { break; }
+        bytes_read += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    Ok((format!("{:x}", hasher.finalize()), bytes_read))
+}
+
+fn cancellable_entries<I>(entries: I, cancel_state: Arc<AtomicU8>) -> impl Iterator<Item = I::Item>
+where
+    I: IntoIterator,
+{
+    entries.into_iter().take_while(move |_| !scan_cancel_requested(&cancel_state))
+}
+
+fn hash_file_since(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
+    if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let opened = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
     if &opened != expected {
         return Err("O arquivo mudou antes da leitura; será reprocessado na próxima indexação.".into());
     }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    let mut bytes_read = 0u64;
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 { break; }
-        bytes_read += read as u64;
-        hasher.update(&buffer[..read]);
-    }
+    let (hash, bytes_read) = hash_reader_with_cancel(&mut file, cancel_state)?;
     let after_handle = FileStamp::from(&file.metadata().map_err(|e| e.to_string())?);
     let after_path = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
     ensure_stable_file(&opened, &after_handle, &after_path, bytes_read)?;
-    Ok((format!("{:x}", hasher.finalize()), opened))
+    Ok((hash, opened))
 }
 
 fn retry_once_if_file_changed<T, F>(first: Result<T, String>, retry: F) -> Result<T, String>
@@ -332,18 +464,20 @@ where
     }
 }
 
-fn hash_file_with_retry(path: &Path, expected: &FileStamp) -> Result<(String, FileStamp), String> {
-    let first = hash_file_since(path, expected);
+fn hash_file_with_retry(path: &Path, expected: &FileStamp, cancel_state: &AtomicU8) -> Result<(String, FileStamp), String> {
+    if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
+    let first = hash_file_since(path, expected, cancel_state);
     retry_once_if_file_changed(first, || {
+            if scan_cancel_requested(cancel_state) { return Err(SCAN_CANCELLED_ERROR.into()); }
             let refreshed = FileStamp::from(&std::fs::metadata(path).map_err(|e| e.to_string())?);
             if refreshed.byte_size > MAX_FILE_SIZE {
                 return Err("O arquivo mudou e excede o limite de indexação; será ignorado na próxima varredura.".into());
             }
-            hash_file_since(path, &refreshed)
+            hash_file_since(path, &refreshed, cancel_state)
     })
 }
 
-fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSummary, String> {
+fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc<AtomicU8>) -> Result<ScanSummary, String> {
     let root = PathBuf::from(folder).canonicalize().map_err(|e| e.to_string())?;
     if !root.is_dir() { return Err("O caminho selecionado não é uma pasta.".into()); }
     let mut connection = open_database(&app)?;
@@ -356,14 +490,18 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
     ).map_err(|e| e.to_string())?;
     let scan_id = connection.last_insert_rowid();
 
-    let transaction = connection.transaction().map_err(|e| e.to_string())?;
+    let result = (|| -> Result<ScanSummary, String> {
+        let transaction = connection.transaction().map_err(|e| e.to_string())?;
     let mut indexed = 0u64;
     let mut skipped = 0u64;
     let mut errors = 0u64;
     let mut visited = 0u64;
     let mut traversal_errors = 0u64;
 
-    for entry_result in WalkDir::new(&root).follow_links(false) {
+    for entry_result in cancellable_entries(
+        WalkDir::new(&root).follow_links(false),
+        cancel_state.clone(),
+    ) {
         let entry = match entry_result {
             Ok(value) => value,
             Err(_) => { errors += 1; traversal_errors += 1; continue; }
@@ -398,8 +536,9 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
             continue;
         }
         let initial_stamp = FileStamp::from(&metadata);
-        let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp) {
+        let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp, &cancel_state) {
             Ok(value) => value,
+            Err(error) if is_scan_cancelled_error(&error) => break,
             Err(_) => { errors += 1; continue; }
         };
         let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -446,38 +585,57 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String) -> Result<ScanSum
             }
         } else { errors += 1; }
     }
-    if traversal_errors == 0 {
-        transaction.execute(
-            "UPDATE files SET status='missing' WHERE root_id=?1 AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?2)",
-            params![root_id, scan_id]
-        ).map_err(|e| e.to_string())?;
+    if !begin_scan_finalization(&cancel_state) {
+        drop(transaction);
+        let (missing, duplicate_hash_groups) =
+            record_cancelled_scan(&connection, scan_id, root_id)?;
+        return Ok(ScanSummary {
+            root: root.to_string_lossy().to_string(), cancelled: true, indexed: 0, skipped: 0,
+            errors: 0, missing, reconciliation_complete: false, duplicate_hash_groups
+        });
     }
-    transaction.commit().map_err(|e| e.to_string())?;
-    connection.execute(
-        "UPDATE scan_runs SET finished_at=CURRENT_TIMESTAMP,status=?1 WHERE id=?2",
-        params![if traversal_errors == 0 { "completed" } else { "partial" }, scan_id]
-    ).map_err(|e| e.to_string())?;
 
-    let missing: u64 = connection.query_row(
-        "SELECT COUNT(*) FROM files WHERE root_id=?1 AND status='missing'",
-        params![root_id], |row| row.get(0)
-    ).map_err(|e| e.to_string())?;
-    let duplicate_hash_groups: u64 = connection.query_row(
-        "SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE status='indexed' GROUP BY sha256 HAVING COUNT(*) > 1)",
-        [], |row| row.get(0)
-    ).map_err(|e| e.to_string())?;
+    let (missing, duplicate_hash_groups) =
+        finalize_scan_transaction(transaction, root_id, scan_id, traversal_errors)?;
 
     Ok(ScanSummary {
-        root: root.to_string_lossy().to_string(), indexed, skipped, errors,
+        root: root.to_string_lossy().to_string(), cancelled: false, indexed, skipped, errors,
         missing, reconciliation_complete: traversal_errors == 0, duplicate_hash_groups
     })
+
+    })();
+
+    if result.is_err() {
+        // A failed scan must not remain marked as running. Cancellation and
+        // successful/partial completion already write their own terminal status.
+        let _ = record_failed_scan(&connection, scan_id);
+    }
+    result
 }
 
 #[tauri::command]
-async fn scan_folder(app: tauri::AppHandle, folder: String) -> Result<ScanSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_folder_blocking(app, folder))
-        .await
-        .map_err(|error| error.to_string())?
+async fn scan_folder(
+    app: tauri::AppHandle,
+    state: State<'_, ScanControl>,
+    folder: String,
+) -> Result<ScanSummary, String> {
+    let cancel_state = acquire_scan_slot(&state.active)?;
+    let worker_state = cancel_state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        scan_folder_blocking(app, folder, worker_state)
+    }).await.map_err(|error| error.to_string());
+
+    release_scan_slot(&state.active, &cancel_state)?;
+    result?
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, ScanControl>) -> Result<(), String> {
+    let active = state.active.lock().map_err(|_| "Não foi possível acessar a indexação ativa.".to_string())?;
+    let Some(cancel_state) = active.as_ref() else {
+        return Err("Não há indexação em andamento para cancelar.".into());
+    };
+    request_scan_cancellation(cancel_state).map_err(str::to_string)
 }
 
 
@@ -826,7 +984,7 @@ fn extract_pdf_text_blocking(app: tauri::AppHandle, file_id: i64) -> Result<serd
     if metadata.len() > MAX_PDF_BYTES {
         return Err("PDF excede o limite de 200 MB para extração.".into());
     }
-    let (current_hash, _) = hash_file_with_retry(Path::new(&file_path), &FileStamp::from(&metadata))?;
+    let (current_hash, _) = hash_file_with_retry(Path::new(&file_path), &FileStamp::from(&metadata), &AtomicU8::new(SCAN_RUNNING))?;
     if current_hash != expected_hash {
         return Err("O PDF foi alterado desde a última varredura. Execute uma nova indexação antes de extrair.".into());
     }
@@ -1205,8 +1363,9 @@ fn set_project_file_link(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ScanControl::default())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![scan_folder, get_dashboard_stats, create_database_backup, restore_database_backup, list_files, extract_pdf_text, extract_pending_pdf_text, list_file_versions, list_discrepancies, list_filename_suggestions, review_filename_suggestion, apply_accepted_filename_suggestion, list_projects, create_project, update_project, archive_project, list_project_roots, set_project_root_link, list_project_disciplines, save_project_discipline, delete_project_discipline, list_project_files, set_project_file_link])
+        .invoke_handler(tauri::generate_handler![scan_folder, cancel_scan, get_dashboard_stats, create_database_backup, restore_database_backup, list_files, extract_pdf_text, extract_pending_pdf_text, list_file_versions, list_discrepancies, list_filename_suggestions, review_filename_suggestion, apply_accepted_filename_suggestion, list_projects, create_project, update_project, archive_project, list_project_roots, set_project_root_link, list_project_disciplines, save_project_discipline, delete_project_discipline, list_project_files, set_project_file_link])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o GED Desktop");
 }
@@ -1215,6 +1374,274 @@ pub fn run() {
 #[cfg(test)]
 mod backup_tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn scan_control_rejects_simultaneous_scans_and_releases_after_completion() {
+        let active = Arc::new(Mutex::new(None));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+
+        for _ in 0..2 {
+            let active = active.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                acquire_scan_slot(&active)
+            }));
+        }
+
+        barrier.wait();
+        let results: Vec<_> = workers.into_iter()
+            .map(|worker| worker.join().expect("scan contender thread"))
+            .collect();
+        let successful: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(successful.len(), 1, "exactly one simultaneous scan may acquire the slot");
+
+        release_scan_slot(&active, &successful[0]).expect("release active scan slot");
+        let next = acquire_scan_slot(&active).expect("a new scan may start after completion");
+        release_scan_slot(&active, &next).expect("release next scan slot");
+    }
+
+    #[test]
+    fn failed_scan_records_error_and_finish_timestamp() {
+        let connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');"
+        ).expect("create fixture schema");
+
+        record_failed_scan(&connection, 1).expect("record failed scan");
+
+        let (status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read failed scan");
+        assert_eq!(status, "error");
+        assert!(finished_at.is_some(), "failed runs must have a finish timestamp");
+    }
+
+    #[test]
+    fn failed_scan_rolls_back_catalog_changes_and_records_error_status() {
+        let connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+             INSERT INTO files(id, status) VALUES (1, 'indexed');"
+        ).expect("create fixture schema");
+
+        {
+            let transaction = connection.unchecked_transaction().expect("begin scan transaction");
+            transaction.execute("UPDATE files SET status='missing' WHERE id=1", [])
+                .expect("simulate attempted reconciliation");
+            transaction.execute("INSERT INTO files(id, status) VALUES (2, 'indexed')", [])
+                .expect("simulate new index entry");
+            // Dropping the uncommitted transaction models an unexpected scan error.
+        }
+
+        record_failed_scan(&connection, 1).expect("record failed scan");
+
+        let original_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original row");
+        let inserted_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("count rolled-back row");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read failed scan status");
+
+        assert_eq!(original_status, "indexed", "failed scans must roll back catalog changes");
+        assert_eq!(inserted_rows, 0, "failed scans must discard new catalog entries");
+        assert_eq!(run_status, "error");
+        assert!(finished_at.is_some(), "failed runs must have a finish timestamp");
+    }
+
+    #[test]
+    fn failed_scan_does_not_overwrite_an_existing_terminal_status() {
+        let connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status, finished_at) VALUES
+                (1, 'completed', 'completed-at'),
+                (2, 'partial', 'partial-at'),
+                (3, 'cancelled', 'cancelled-at'),
+                (4, 'error', 'error-at');"
+        ).expect("create fixture schema");
+
+        for (id, expected_status, expected_finished_at) in [
+            (1_i64, "completed", "completed-at"),
+            (2_i64, "partial", "partial-at"),
+            (3_i64, "cancelled", "cancelled-at"),
+            (4_i64, "error", "error-at"),
+        ] {
+            record_failed_scan(&connection, id).expect("record failed scan without overwriting terminal state");
+            let (status, finished_at): (String, Option<String>) = connection.query_row(
+                "SELECT status, finished_at FROM scan_runs WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?))
+            ).expect("read terminal scan state");
+            assert_eq!(status, expected_status);
+            assert_eq!(finished_at.as_deref(), Some(expected_finished_at));
+        }
+    }
+
+    #[test]
+    fn successful_scan_finalization_reconciles_missing_files_and_commits_terminal_status() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES
+                (1, 7, 'indexed', 'stale-hash', NULL),
+                (2, 7, 'indexed', 'duplicate-hash', 1),
+                (3, 7, 'indexed', 'duplicate-hash', 1);"
+        ).expect("create successful finalization fixture");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        let (missing, duplicate_groups) =
+            finalize_scan_transaction(transaction, 7, 1, 0).expect("finalize successful scan");
+
+        let stale_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read stale file status");
+        let current_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("read current file status");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read completed scan");
+
+        assert_eq!(missing, 1);
+        assert_eq!(duplicate_groups, 1);
+        assert_eq!(stale_status, "missing");
+        assert_eq!(current_status, "indexed");
+        assert_eq!(run_status, "completed");
+        assert!(finished_at.is_some(), "completed scan must have a finish timestamp");
+    }
+
+    #[test]
+    fn partial_scan_finalization_does_not_mark_unseen_files_as_missing() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES
+                (1, 7, 'indexed', 'unseen-hash', NULL);"
+        ).expect("create partial finalization fixture");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        let (missing, _) =
+            finalize_scan_transaction(transaction, 7, 1, 1).expect("finalize partial scan");
+
+        let file_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read unvisited file status");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read partial scan");
+
+        assert_eq!(missing, 0);
+        assert_eq!(file_status, "indexed", "partial scans must not reconcile unseen files");
+        assert_eq!(run_status, "partial");
+        assert!(finished_at.is_some(), "partial scan must have a finish timestamp");
+    }
+
+    #[test]
+    fn finalization_failure_rolls_back_catalog_and_keeps_run_running_for_error_handler() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES (1, 7, 'indexed', 'old-hash', NULL);
+             CREATE TRIGGER reject_scan_completion BEFORE UPDATE OF status ON scan_runs
+             WHEN NEW.status IN ('completed', 'partial')
+             BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END;"
+        ).expect("create fixture schema and failure trigger");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        transaction.execute(
+            "UPDATE files SET status='indexed', last_seen_scan_id=1 WHERE id=1", []
+        ).expect("simulate scan catalog mutation");
+        transaction.execute(
+            "INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES (2, 7, 'indexed', 'new-hash', 1)",
+            []
+        ).expect("simulate new indexed file");
+
+        let result = finalize_scan_transaction(transaction, 7, 1, 0);
+        assert!(result.is_err(), "injected terminal-status failure must abort finalization");
+
+        let original_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original file");
+        let new_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("count new file");
+        let original_last_seen: Option<i64> = connection.query_row(
+            "SELECT last_seen_scan_id FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original scan marker");
+        let run_status: String = connection.query_row(
+            "SELECT status FROM scan_runs WHERE id=1", [], |row| row.get(0)
+        ).expect("read scan run");
+
+        assert_eq!(original_status, "indexed", "catalog changes must roll back");
+        assert_eq!(new_rows, 0, "new catalog rows must roll back");
+        assert_eq!(original_last_seen, None, "existing file scan markers must roll back");
+        assert_eq!(run_status, "running", "the outer error handler must still be able to mark the run as error");
+        record_failed_scan(&connection, 1).expect("record failed scan after rollback");
+        let failed_status: String = connection.query_row(
+            "SELECT status FROM scan_runs WHERE id=1", [], |row| row.get(0)
+        ).expect("read failed run");
+        assert_eq!(failed_status, "error");
+    }
+
+    #[test]
+    fn cancelled_scan_rolls_back_catalog_changes_and_records_terminal_status() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL);
+             INSERT INTO files(id, root_id, status, sha256) VALUES (1, 7, 'indexed', 'original-hash');"
+        ).expect("create fixture schema");
+
+        {
+            let transaction = connection.transaction().expect("begin scan transaction");
+            transaction.execute("UPDATE files SET status='missing' WHERE id=1", []).expect("simulate attempted reconciliation");
+            transaction.execute(
+                "INSERT INTO files(id, root_id, status, sha256) VALUES (2, 7, 'indexed', 'new-hash')",
+                []
+            ).expect("simulate new index entry");
+        }
+
+        let (missing, duplicate_groups) =
+            record_cancelled_scan(&connection, 1, 7).expect("record cancellation through production helper");
+
+        let original_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read original row");
+        let inserted_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("count rolled-back row");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read scan status");
+
+        assert_eq!(original_status, "indexed", "rollback must preserve pre-scan catalog state");
+        assert_eq!(inserted_rows, 0, "rollback must discard newly indexed files");
+        assert_eq!(missing, 0, "cancelled scans must not mark existing files as missing");
+        assert_eq!(duplicate_groups, 0);
+        assert_eq!(run_status, "cancelled");
+        assert!(finished_at.is_some(), "cancelled runs must have a finish timestamp");
+    }
 
     #[test]
     fn stable_file_check_rejects_changes_during_hashing() {
@@ -1270,10 +1697,97 @@ mod backup_tests {
         ));
         std::fs::write(&path, b"stable fixture").expect("write fixture");
         let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
-        let (result, verified_stamp) = hash_file_with_retry(&path, &stamp).expect("hash stable file");
+        let cancel_state = AtomicU8::new(SCAN_RUNNING);
+        let (result, verified_stamp) = hash_file_with_retry(&path, &stamp, &cancel_state).expect("hash stable file");
         assert_eq!(result, format!("{:x}", Sha256::digest(b"stable fixture")));
         assert_eq!(verified_stamp, stamp);
         std::fs::remove_file(path).expect("remove fixture");
+    }
+
+    #[test]
+    fn only_the_explicit_cancellation_error_is_classified_as_cancellation() {
+        assert!(is_scan_cancelled_error(SCAN_CANCELLED_ERROR));
+        assert!(!is_scan_cancelled_error("Permissão negada."));
+        assert!(!is_scan_cancelled_error("Falha de leitura do arquivo."));
+    }
+
+    #[test]
+    fn hash_reader_stops_when_cancellation_arrives_between_chunks() {
+        struct CancelAfterFirstRead<'a> {
+            inner: Cursor<Vec<u8>>,
+            state: &'a AtomicU8,
+            reads: usize,
+        }
+
+        impl Read for CancelAfterFirstRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.inner.read(buffer)?;
+                self.reads += 1;
+                if self.reads == 1 && count > 0 {
+                    self.state.store(SCAN_CANCEL_REQUESTED, Ordering::Release);
+                }
+                Ok(count)
+            }
+        }
+
+        let state = AtomicU8::new(SCAN_RUNNING);
+        let mut reader = CancelAfterFirstRead {
+            inner: Cursor::new(vec![7u8; 2 * 1024 * 1024]),
+            state: &state,
+            reads: 0,
+        };
+
+        let result = hash_reader_with_cancel(&mut reader, &state);
+        assert_eq!(result.unwrap_err(), SCAN_CANCELLED_ERROR);
+        assert_eq!(reader.reads, 1, "the second chunk must not be read after cancellation");
+    }
+
+    #[test]
+    fn cancellable_entry_iterator_stops_between_files() {
+        let state = Arc::new(AtomicU8::new(SCAN_RUNNING));
+        let mut entries = cancellable_entries(vec!["first.dwg", "second.dwg"], state.clone());
+
+        assert_eq!(entries.next(), Some("first.dwg"));
+        state.store(SCAN_CANCEL_REQUESTED, Ordering::Release);
+        assert_eq!(entries.next(), None, "the next file must not be processed after cancellation");
+    }
+
+    #[test]
+    fn cancelled_hash_stops_before_reading_file() {
+        let path = std::env::temp_dir().join(format!("ged-cancel-hash-{}.bin", std::process::id()));
+        std::fs::write(&path, b"cancel fixture").expect("write fixture");
+        let stamp = FileStamp::from(&std::fs::metadata(&path).expect("fixture metadata"));
+        let cancel_state = AtomicU8::new(SCAN_CANCEL_REQUESTED);
+        let result = hash_file_since(&path, &stamp, &cancel_state);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(result.unwrap_err(), SCAN_CANCELLED_ERROR);
+    }
+
+    #[test]
+    fn cancellation_and_finalization_gate_are_mutually_exclusive() {
+        let cancel_first = AtomicU8::new(SCAN_RUNNING);
+        request_scan_cancellation(&cancel_first).expect("request cancellation before finalization");
+        assert!(!begin_scan_finalization(&cancel_first), "a cancelled scan must not enter finalization");
+        assert_eq!(cancel_first.load(Ordering::Acquire), SCAN_CANCEL_REQUESTED);
+
+        let finalize_first = AtomicU8::new(SCAN_RUNNING);
+        assert!(begin_scan_finalization(&finalize_first), "a running scan may enter finalization");
+        assert_eq!(
+            request_scan_cancellation(&finalize_first),
+            Err("A indexação já está finalizando e não pode mais ser cancelada.")
+        );
+        assert_eq!(finalize_first.load(Ordering::Acquire), SCAN_FINALIZING);
+    }
+
+    #[test]
+    fn repeated_cancellation_request_is_reported_without_changing_state() {
+        let state = AtomicU8::new(SCAN_RUNNING);
+        request_scan_cancellation(&state).expect("first cancellation request");
+        assert_eq!(
+            request_scan_cancellation(&state),
+            Err("O cancelamento já foi solicitado.")
+        );
+        assert_eq!(state.load(Ordering::Acquire), SCAN_CANCEL_REQUESTED);
     }
 
     #[test]
