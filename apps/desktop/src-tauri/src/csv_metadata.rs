@@ -223,11 +223,11 @@ mod tests {
         );
         let path = std::env::temp_dir().join(file_name);
         let mut csv_data = String::from(
-            "arquivo;ramo;candidato_a_titulo;rodovia;trecho;escala;desenho_artesp;desenho_interno\\n"
+            "arquivo;ramo;candidato_a_titulo;rodovia;trecho;escala;desenho_artesp;desenho_interno\n"
         );
         for index in 0..10_000 {
             csv_data.push_str(&format!(
-                "desenho-{index:05}.dwg;A;Titulo {index};SP-001;Trecho;1:100;ART-{index};INT-{index}\\n"
+                "desenho-{index:05}.dwg;A;Titulo {index};SP-001;Trecho;1:100;ART-{index};INT-{index}\n"
             ));
         }
         fs::write(&path, csv_data).unwrap();
