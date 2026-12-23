@@ -273,7 +273,7 @@ mod tests {
         let path = std::env::temp_dir().join(file_name);
         fs::write(&path, "coluna_desconhecida\nvalor\n").unwrap();
 
-        let result = import_metadata_csv(&connection, 1, &path);
+        let result = import_metadata_csv(&connection, 1, path.parent().expect("fixture parent"), &path);
         let _ = fs::remove_file(&path);
 
         assert!(result.is_err(), "CSV não reconhecido deve retornar erro explícito");
