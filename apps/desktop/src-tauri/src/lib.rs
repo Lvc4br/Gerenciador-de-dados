@@ -68,6 +68,24 @@ fn scan_cancel_requested(state: &AtomicU8) -> bool {
     state.load(Ordering::Acquire) == SCAN_CANCEL_REQUESTED
 }
 
+fn request_scan_cancellation(state: &AtomicU8) -> Result<(), &'static str> {
+    state.compare_exchange(
+        SCAN_RUNNING, SCAN_CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire
+    ).map(|_| ()).map_err(|current| {
+        if current == SCAN_FINALIZING {
+            "A indexação já está finalizando e não pode mais ser cancelada."
+        } else {
+            "O cancelamento já foi solicitado."
+        }
+    })
+}
+
+fn begin_scan_finalization(state: &AtomicU8) -> bool {
+    state.compare_exchange(
+        SCAN_RUNNING, SCAN_FINALIZING, Ordering::AcqRel, Ordering::Acquire
+    ).is_ok()
+}
+
 fn is_scan_cancelled_error(error: &str) -> bool {
     error == SCAN_CANCELLED_ERROR
 }
@@ -528,7 +546,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
             }
         } else { errors += 1; }
     }
-    if cancel_state.compare_exchange(SCAN_RUNNING, SCAN_FINALIZING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    if !begin_scan_finalization(&cancel_state) {
         drop(transaction);
         let (missing, duplicate_hash_groups) =
             record_cancelled_scan(&connection, scan_id, root_id)?;
@@ -587,15 +605,7 @@ fn cancel_scan(state: State<'_, ScanControl>) -> Result<(), String> {
     let Some(cancel_state) = active.as_ref() else {
         return Err("Não há indexação em andamento para cancelar.".into());
     };
-    cancel_state.compare_exchange(
-        SCAN_RUNNING, SCAN_CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire
-    ).map(|_| ()).map_err(|current| {
-        if current == SCAN_FINALIZING {
-            "A indexação já está finalizando e não pode mais ser cancelada.".into()
-        } else {
-            "O cancelamento já foi solicitado.".into()
-        }
-    })
+    request_scan_cancellation(cancel_state).map_err(str::to_string)
 }
 
 
@@ -1524,13 +1534,30 @@ mod backup_tests {
     }
 
     #[test]
-    fn cancellation_is_rejected_after_scan_enters_finalization() {
-        let state = AtomicU8::new(SCAN_FINALIZING);
-        let result = state.compare_exchange(
-            SCAN_RUNNING, SCAN_CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire
+    fn cancellation_and_finalization_gate_are_mutually_exclusive() {
+        let cancel_first = AtomicU8::new(SCAN_RUNNING);
+        request_scan_cancellation(&cancel_first).expect("request cancellation before finalization");
+        assert!(!begin_scan_finalization(&cancel_first), "a cancelled scan must not enter finalization");
+        assert_eq!(cancel_first.load(Ordering::Acquire), SCAN_CANCEL_REQUESTED);
+
+        let finalize_first = AtomicU8::new(SCAN_RUNNING);
+        assert!(begin_scan_finalization(&finalize_first), "a running scan may enter finalization");
+        assert_eq!(
+            request_scan_cancellation(&finalize_first),
+            Err("A indexação já está finalizando e não pode mais ser cancelada.")
         );
-        assert!(result.is_err());
-        assert_eq!(state.load(Ordering::Acquire), SCAN_FINALIZING);
+        assert_eq!(finalize_first.load(Ordering::Acquire), SCAN_FINALIZING);
+    }
+
+    #[test]
+    fn repeated_cancellation_request_is_reported_without_changing_state() {
+        let state = AtomicU8::new(SCAN_RUNNING);
+        request_scan_cancellation(&state).expect("first cancellation request");
+        assert_eq!(
+            request_scan_cancellation(&state),
+            Err("O cancelamento já foi solicitado.")
+        );
+        assert_eq!(state.load(Ordering::Acquire), SCAN_CANCEL_REQUESTED);
     }
 
     #[test]
