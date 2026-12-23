@@ -1490,6 +1490,71 @@ mod backup_tests {
     }
 
     #[test]
+    fn successful_scan_finalization_reconciles_missing_files_and_commits_terminal_status() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES
+                (1, 7, 'indexed', 'stale-hash', NULL),
+                (2, 7, 'indexed', 'duplicate-hash', 1),
+                (3, 7, 'indexed', 'duplicate-hash', 1);"
+        ).expect("create successful finalization fixture");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        let (missing, duplicate_groups) =
+            finalize_scan_transaction(transaction, 7, 1, 0).expect("finalize successful scan");
+
+        let stale_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read stale file status");
+        let current_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=2", [], |row| row.get(0)
+        ).expect("read current file status");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read completed scan");
+
+        assert_eq!(missing, 1);
+        assert_eq!(duplicate_groups, 1);
+        assert_eq!(stale_status, "missing");
+        assert_eq!(current_status, "indexed");
+        assert_eq!(run_status, "completed");
+        assert!(finished_at.is_some(), "completed scan must have a finish timestamp");
+    }
+
+    #[test]
+    fn partial_scan_finalization_does_not_mark_unseen_files_as_missing() {
+        let mut connection = Connection::open_in_memory().expect("open test database");
+        connection.execute_batch(
+            "CREATE TABLE scan_runs(id INTEGER PRIMARY KEY, status TEXT NOT NULL, finished_at TEXT);
+             INSERT INTO scan_runs(id, status) VALUES (1, 'running');
+             CREATE TABLE files(id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL, status TEXT NOT NULL, sha256 TEXT NOT NULL, last_seen_scan_id INTEGER);
+             INSERT INTO files(id, root_id, status, sha256, last_seen_scan_id) VALUES
+                (1, 7, 'indexed', 'unseen-hash', NULL);"
+        ).expect("create partial finalization fixture");
+
+        let transaction = connection.transaction().expect("begin scan transaction");
+        let (missing, _) =
+            finalize_scan_transaction(transaction, 7, 1, 1).expect("finalize partial scan");
+
+        let file_status: String = connection.query_row(
+            "SELECT status FROM files WHERE id=1", [], |row| row.get(0)
+        ).expect("read unvisited file status");
+        let (run_status, finished_at): (String, Option<String>) = connection.query_row(
+            "SELECT status, finished_at FROM scan_runs WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ).expect("read partial scan");
+
+        assert_eq!(missing, 0);
+        assert_eq!(file_status, "indexed", "partial scans must not reconcile unseen files");
+        assert_eq!(run_status, "partial");
+        assert!(finished_at.is_some(), "partial scan must have a finish timestamp");
+    }
+
+    #[test]
     fn finalization_failure_rolls_back_catalog_and_keeps_run_running_for_error_handler() {
         let mut connection = Connection::open_in_memory().expect("open test database");
         connection.execute_batch(
