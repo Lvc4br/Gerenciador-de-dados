@@ -24,6 +24,10 @@ fn scan_cancel_requested(state: &AtomicU8) -> bool {
     state.load(Ordering::Acquire) == SCAN_CANCEL_REQUESTED
 }
 
+fn is_scan_cancelled_error(error: &str) -> bool {
+    error == SCAN_CANCELLED_ERROR
+}
+
 #[derive(Serialize)]
 struct ScanSummary {
     root: String,
@@ -419,7 +423,7 @@ fn scan_folder_blocking(app: tauri::AppHandle, folder: String, cancel_state: Arc
         let initial_stamp = FileStamp::from(&metadata);
         let (hash, indexed_stamp) = match hash_file_with_retry(path, &initial_stamp, &cancel_state) {
             Ok(value) => value,
-            Err(_) if scan_cancel_requested(&cancel_state) => break,
+            Err(error) if is_scan_cancelled_error(&error) => break,
             Err(_) => { errors += 1; continue; }
         };
         let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -1412,6 +1416,13 @@ mod backup_tests {
         assert_eq!(result, format!("{:x}", Sha256::digest(b"stable fixture")));
         assert_eq!(verified_stamp, stamp);
         std::fs::remove_file(path).expect("remove fixture");
+    }
+
+    #[test]
+    fn only_the_explicit_cancellation_error_is_classified_as_cancellation() {
+        assert!(is_scan_cancelled_error(SCAN_CANCELLED_ERROR));
+        assert!(!is_scan_cancelled_error("Permissão negada."));
+        assert!(!is_scan_cancelled_error("Falha de leitura do arquivo."));
     }
 
     #[test]
